@@ -1,0 +1,79 @@
+.studio{height:100dvh;position:relative;isolation:isolate;display:flex;flex-direction:column;overflow:hidden;background:#050a1c;color:#eff5ff;--edge:#b0ceff26}
+.backdrop{position:absolute;inset:0;z-index:-1;background:linear-gradient(#03091c,#101f4a 47%,#5369ac 75%,#071026)}
+.backdrop:after{content:'';position:absolute;inset:0;background:linear-gradient(#02061544,#030a2066 55%,#030a2040)}
+.backdrop .lunar{width:clamp(72px,9vw,155px);right:12%;top:12%}
+.backdrop .ranges{height:42%}.backdrop .lake{top:81%}
+.thread .backdrop{opacity:.15}
+.studio button,.studio a,.studio label,.studio h2,.studio h3,.studio summary,.working,.topline,.runbar,.controls,.prompts,.permission>div{display:flex;align-items:center;gap:9px}
+.studio button{border-radius:12px;padding:10px 13px;color:#d4e4ff;background:transparent}
+.studio button:hover{background:#aecfff19;color:white}
+.studio button:focus-visible,.studio a:focus-visible{outline:2px solid #b4dcff}
+.studio small{font:12px/1.6 inherit;color:#a9bddf}
+.topline{padding:14px 24px;gap:13px;z-index:2}
+.topline a{font-weight:600;font-size:18px;letter-spacing:-.5px}
+.topline a svg{width:22px;height:22px;filter:drop-shadow(0 0 9px #91bfff88)}
+.topline sup,.topline small{border-radius:16px;background:#8dbfff1c;padding:3px 9px;font-size:11px}
+.spacer{flex:1}
+.studio .fresh,.studio .prompts button,.finalReport button{border:1px solid var(--edge);background:#0c193683;border-radius:30px;font-size:13px}
+.welcome,.composeWrap,.conversation,.runbar{width:min(800px,92vw);margin-inline:auto}
+.welcome{margin-block:auto;transform:translateY(-5vh);text-align:center}
+.welcome h1{font-size:clamp(38px,4.3vw,68px);line-height:1.1;font-weight:500;letter-spacing:-.055em}
+.welcome em{font:italic 1.07em Georgia,serif;background:none;color:#bfdeff;letter-spacing:-.06em;padding:0;white-space:nowrap}
+.studio p{padding:0;color:#cbdaf2;line-height:1.7;font-size:15px}
+.welcome p{margin:14px auto 30px;font-size:16px}
+.composer{padding:20px;border-radius:25px;background:linear-gradient(120deg,#142649ef,#0b1734ed);border:1px solid #98bfff52;box-shadow:0 18px 70px #02091d55,inset 0 1px #cfedff18;transition:.3s}
+.composer:focus-within{border-color:#97caffac;box-shadow:0 0 46px #689fff2b}
+.composer textarea{background:none;resize:none;width:100%;outline:none;color:white;font:inherit;font-size:16px;line-height:1.6;padding:0 4px}
+.composer textarea::placeholder{color:#b1c5e4}
+.controls{margin-top:12px;flex-wrap:wrap}
+.controls label,.controls span{margin:0;letter-spacing:0;text-transform:none;font:13px inherit;color:#d1e2ff;font-family:inherit;font-size:13px;gap:6px}
+.controls label{background:#8cbaff10;padding:6px 10px;border-radius:10px;border:1px solid var(--edge)}
+.controls select{background:transparent;border:0;font:inherit;padding:0;color:inherit;cursor:pointer}
+.controls option{background:#102348}
+.controls span{color:#9db3d8;font-size:12px}
+.studio .send,.studio .allow{background:#deedff;color:#0c2040;border-radius:30px}
+.studio .send{margin-left:auto;padding:11px}
+.send:disabled{opacity:.46;cursor:default}
+.studio .send:hover,.studio .allow:hover{background:white;color:#112746}
+.composeWrap>small{text-align:center;margin-top:12px;font-size:12px;color:#c5d5ec}
+.prompts{justify-content:center;flex-wrap:wrap;margin-top:24px}
+.studio .prompts button{background:#0b183baf;backdrop-filter:blur(14px)}
+.prompts svg{width:14px}
+.studio .recent{margin:14px auto 0;font-size:13px;background:#08163388}
+.overlay{position:absolute;inset:0;z-index:6;background:#02071a99;backdrop-filter:blur(6px)}
+.archives{height:100%;overflow:auto;background:#081329;padding:18px;width:min(340px,92vw);border-right:1px solid var(--edge)}
+.archives>button{width:100%;margin:10px 0}
+.archives b{display:block;overflow-wrap:anywhere}
+.archives h2{justify-content:space-between}
+.runbar{padding:8px 0 14px;border-bottom:1px solid var(--edge)}
+.runbar>div{flex:1}
+.runbar button{font-size:13px}
+.conversation{flex:1;min-height:0;overflow:auto;scrollbar-width:thin;scrollbar-color:#344871 transparent;padding:22px 14px 20px 4px;overflow-wrap:anywhere;font-size:15px}
+.conversation>*{margin:16px 0}
+.conversation h2,.conversation h3{font-size:16px;font-weight:600}
+.conversation h2 svg{color:#afd4ff}
+.bubble{margin-left:auto;max-width:85%;width:fit-content;background:#1a325b;border:1px solid var(--edge);padding:12px 18px;border-radius:20px 20px 5px 20px;white-space:pre-wrap}
+.studio details{border:0;padding:0;color:#b4c8eb;font-size:14px}
+.studio summary{font-size:14px;letter-spacing:0;margin:0 0 8px;width:fit-content;cursor:pointer}
+.studio summary:after{color:#7896c0;margin-left:6px}
+.studio pre,.permission,.finalReport{background:#0f1f3bdd;border:1px solid var(--edge);border-radius:16px;padding:18px;line-height:1.9}
+.studio pre svg{display:inline;margin-right:8px}.studio ins{color:#a5e9da;text-decoration:none}.studio del{color:#ffc1bc;text-decoration:none}
+.permission{border-color:#8fbaff80;box-shadow:0 0 38px #82abff12}
+.permission p,.finalReport p{margin:8px 0 16px}
+.working{color:#acd6ff}.working svg{animation:spinAgent 2s linear infinite}
+@keyframes spinAgent{to{transform:rotate(360deg)}}
+.thread .composeWrap{padding:10px 0 14px}
+.thread .composer{padding:12px 16px;border-radius:19px}
+.thread .controls{margin-top:0}
+@media(max-width:700px){
+.topline{padding:12px 9px;gap:6px}.topline button{padding:8px}.topline small,.controls span{display:none}
+.topline a{font-size:16px}.studio .fresh{padding:8px;font-size:12px}
+.welcome{transform:none;padding-bottom:20px}.welcome h1 em{display:block}
+.welcome p{font-size:14px;max-width:330px;margin:12px auto 22px}
+.backdrop .lunar{width:58px;top:10%;right:9%}
+.composer{padding:13px}.controls{gap:5px}.controls label{font-size:12px;padding:6px;gap:3px}
+.studio .send{padding:8px}.prompts{gap:6px;margin-top:13px}.studio .prompts button{font-size:12px;padding:8px 10px}
+.composeWrap>small{font-size:11px}.runbar button{padding:6px}.conversation{padding-right:4px}
+}
+@media(max-height:740px){.empty{overflow-y:auto}.welcome{transform:none;padding-block:32px}.backdrop .lunar{opacity:.35}.thread .composeWrap>small{display:none}}
+

@@ -1,0 +1,1 @@
+{"private":true,"type":"module","dependencies":{"@future-agi/omega-core":"^1.5.0","@future-agi/omega-memory":"^1.5.0","@future-agi/omega-sdk":"^1.5.0","diff":"^8.0.4","typescript":"^5.9.3"}}

@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.bundle/
+out/
+*.log
+
+.env
+.env.*
+!.env.example
+backend/runs/
+__pycache__/
+.pytest_cache/
+*.tsbuildinfo
+*.zip
+*.html
+!backend/shift.html
+/*.png

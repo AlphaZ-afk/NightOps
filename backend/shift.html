@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>NightOps · Night Shift</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 70% 0,#183876,transparent 54%),#050b1e;color:#eef6ff;font:15px/1.6 system-ui;min-height:100vh}body:before{content:'';position:fixed;inset:0;pointer-events:none;background:radial-gradient(#bbe2ff55 1px,transparent 1px) 0 0/133px 157px;z-index:-1}
+main{width:min(820px,92vw);margin:auto;padding:42px 0}nav,footer,.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}nav{justify-content:space-between}a{color:#bcddff;text-decoration:none}h1{font-size:clamp(35px,6vw,62px);line-height:1.1;font-weight:500;letter-spacing:-.05em;margin:60px 0 18px}em{font-family:Georgia;color:#bcdbff}p,small{color:#bbcee8}
+article{border:1px solid #b8d9ff33;border-radius:22px;background:#0d1a34d9;padding:24px;margin:26px 0}
+button,select{border:1px solid #91bfff33;padding:11px 16px;border-radius:24px;background:#13294d;color:white;cursor:pointer;font:inherit;font-size:14px;max-width:100%}button.primary{background:#dcefff;color:#07172f;font-weight:600}button:hover{filter:brightness(1.2)}button:disabled{opacity:.5;cursor:default}
+li{padding:13px 0;border-bottom:1px solid #ffffff12;overflow-wrap:anywhere}ol{list-style:none;padding:0}time{font:12px monospace;color:#94c3ff;margin-right:18px}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#c8ebff;background:#060e21;padding:18px;border-radius:14px;font-size:13px}#error{color:#ffcd98}footer{margin-top:18px}strong{font-weight:550}
+</style>
+<main><nav><a href="/">☾　NightOps</a><a href="/#workspace">Scripted chat demo ↗</a></nav>
+<h1>TypeScript <em>night shift.</em></h1>
+<p>Find unused named imports, check a proposed cleanup in memory and review the patch. Your working tree stays untouched.</p>
+<article><strong id="root"></strong><p id="provider"></p><div class="bar"><select id="mode" aria-label="Execution mode"><option value="fixture">Omega · scripted test</option><option value="live">Omega · live scan</option><option value="night">Omega · 6h 1m watch</option></select><button class="primary" id="start">Start shift</button></div>
+<p><small>Live mode sends candidate import names, paths and compiler counts to your configured provider. Watch mode rescans every 15 minutes and calls the agents on changed findings. Keep the server awake.</small></p></article>
+<p id="error" role="alert"></p><div class="bar"><select id="history" aria-label="Run history"></select><b id="status" role="status"></b></div>
+<ol id="events"></ol><pre id="diff" hidden></pre><div id="actions" class="bar"></div><footer id="downloads"></footer></main>
+<script>
+const el=id=>document.getElementById(id)
+let runs=[],active='',busy=false
+async function request(path,body){
+ const res=await fetch('/api/runs'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
+ const data=await res.json()
+ if(!res.ok)throw Error(data.detail)
+ return data
+}
+async function submit(path,body){
+ if(busy)return
+ busy=true
+ try{active=(await request(path,body)).id;el('error').textContent='';await refresh()}catch(e){el('error').textContent=e.message}finally{busy=false}
+}
+el('start').onclick=()=>{const v=el('mode').value;submit('',{mode:v==='fixture'?v:'live',overnight:v==='night'})}
+el('history').onchange=e=>{active=e.target.value;draw()}
+function draw(){
+ const r=runs.find(j=>j.id===active)
+ if(!r)return
+ el('history').value=r.id
+ el('status').textContent=r.paused?'Paused':r.phase==='approval'?'Review patch for export':r.phase
+ el('events').replaceChildren(...r.events.map(e=>{
+ const li=document.createElement('li'),t=document.createElement('time')
+ t.textContent=new Date(e.at).toLocaleTimeString()
+ li.append(t,e.message);return li
+ }))
+ el('diff').hidden=!r.diff;el('diff').textContent=r.diff
+ el('actions').replaceChildren();el('downloads').replaceChildren()
+ function action(name,label){
+ const b=document.createElement('button');b.textContent=label
+ b.onclick=()=>submit('/'+r.id,{action:name,digest:r.digest||''});el('actions').append(b)
+ }
+ if(r.phase==='approval'){action('approve','Approve export');action('decline','Decline')}
+ else if(!['complete','approved','declined','stopped','failed'].includes(r.phase)){
+ r.paused?action('resume','Resume'):action('pause','Pause');action('stop','Stop')
+ }
+ for(const file of ['report','log',...(r.phase==='approved'?['patch']:[])]){
+ const a=document.createElement('a');a.href='/api/runs/'+r.id+'/'+file;a.download=r.id+'.'+({report:'md',log:'jsonl',patch:'patch'})[file];a.textContent='Download '+file;el('downloads').append(a)
+ }
+}
+async function refresh(){
+ try{
+ const data=await request('')
+ el('root').textContent='Source folder · '+data.root
+ el('provider').textContent=data.model||'No live model configured. The scripted test still runs the real compiler.'
+ for(const opt of el('mode').options)opt.disabled=opt.value!=='fixture'&&!data.model
+ if(JSON.stringify(data.runs)===JSON.stringify(runs)&&runs.length)return
+ runs=data.runs
+ if(!runs.some(r=>r.id===active))active=runs[0]?.id
+ el('history').hidden=!runs.length
+ el('history').replaceChildren(...runs.map(r=>new Option(r.model+' · '+r.id.slice(0,8),r.id)))
+ draw()
+ }catch(e){el('error').textContent=e.message}
+}
+refresh();setInterval(refresh,2500)
+</script></html>

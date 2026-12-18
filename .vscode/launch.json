@@ -1,0 +1,18 @@
+{
+  "version": "0.2.0",
+  "configurations": [{
+    "name": "Run NightOps",
+    "type": "node",
+    "request": "launch",
+    "program": "${workspaceFolder}/node_modules/next/dist/bin/next",
+    "args": ["dev", "--webpack", "--hostname", "127.0.0.1"],
+    "cwd": "${workspaceFolder}",
+    "console": "integratedTerminal",
+    "outputCapture": "std",
+    "serverReadyAction": {
+      "pattern": "Local:.*?(http://127\\.0\\.0\\.1:[0-9]+)",
+      "uriFormat": "%s",
+      "action": "openExternally"
+    }
+  }]
+}

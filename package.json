@@ -1,0 +1,23 @@
+{
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build --webpack"
+  },
+  "dependencies": {
+    "next": "16.1.6",
+    "react": "19.2.3",
+    "react-dom": "19.2.3",
+    "lucide-react": "0.575.0",
+    "recharts": "3.9.1",
+    "react-is": "16.13.1",
+    "framer-motion": "13.4.0",
+    "typescript": "5.9.3",
+    "@types/react": "19.2.14",
+    "@types/node": "20.19.33",
+    "tailwindcss": "4.1.18",
+    "@tailwindcss/postcss": "4.1.18",
+    "geist": "1.7.2",
+    "playwright-core": "1.63.0"
+  }
+}
