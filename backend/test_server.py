@@ -217,6 +217,52 @@ def test_public_output_does_not_expose_agent_internals():
     assert "private" not in str(s.public(j))
 
 
+def test_sonar_scan_uses_mocked_cloud_and_sorts(monkeypatch):
+    import httpx
+    from sonar_client import SonarClient
+    calls = []
+    def handler(request):
+        calls.append(request)
+        if request.url.path.endswith("project_status"):
+            return httpx.Response(200, json={"projectStatus": {"status": "OK", "conditions": []}})
+        return httpx.Response(200, json={"issues": [
+            {"key": "minor", "severity": "MINOR", "component": "p:a.py"},
+            {"key": "critical", "severity": "CRITICAL", "component": "p:b.py"}],
+            "paging": {"pageIndex": 1, "pageSize": 100, "total": 2}})
+    monkeypatch.setenv("SONAR_TOKEN", "secret")
+    monkeypatch.setattr(s, "SonarClient", lambda token: SonarClient(token, transport=httpx.MockTransport(handler)))
+    result = s.sonar_scan()
+    assert [item["key"] for item in result["candidates"]] == ["critical", "minor"]
+    assert result["quality_gate"]["status"] == "OK"
+    assert len(calls) == 2 and all(call.method == "GET" for call in calls)
+
+
+def test_sonar_pipeline_persists_tasks_and_gate(monkeypatch):
+    monkeypatch.setenv("SONAR_TOKEN", "never-persist-this")
+    uid = asyncio.run(s.start(s.Start(mode="fixture", source="sonarqube")))["id"]
+    findings = [dict(key="high", file="src/a.py", severity="CRITICAL", rule="py:1", message="fix"),
+                dict(key="low", file="src/b.py", severity="MINOR", rule="py:2", message="fix")]
+    async def invoke(j):
+        if j["phase"] == "scan":
+            return dict(candidates=findings, quality_gate={"status":"ERROR", "conditions":[]})
+        if j["phase"] == "analysis":
+            assert j["scan"]["candidates"] == findings
+            return dict(result=dict(summary="analysis"))
+        return dict(result=dict(indices=[0], summary="plan"))
+    monkeypatch.setattr(s, "invoke", invoke)
+    for _ in range(3):
+        asyncio.run(s.tick(s.get(uid)))
+    job = s.get(uid)
+    assert job["phase"] == "complete"
+    assert [t["issue_id"] for t in job["tasks"]] == ["high", "low"]
+    assert job["tasks"][0]["file"] == "src/a.py"
+    assert job["tasks"][0]["verification"]
+    assert job["quality_gate"]["status"] == "ERROR"
+    assert "never-persist-this" not in str(job)
+    assert len(job["events"]) >= 7
+    assert asyncio.run(s.artifact(uid, "sonar")).status_code == 200
+
+
 def test_invalid_model_identifier_rejected(monkeypatch):
     monkeypatch.setattr(s, "MODEL", "openai:key=secret")
     assert s.provider_health()["status"] == "invalid_model"
