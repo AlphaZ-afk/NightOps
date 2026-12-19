@@ -10,6 +10,9 @@ def isolated(tmp_path,monkeypatch):
     monkeypatch.setattr(s,"DB",tmp_path/"jobs.db")
     monkeypatch.setattr(s,"ROOT",tmp_path)
     monkeypatch.setattr(s,"MODEL","")
+    monkeypatch.setenv("NIGHTOPS_COST_BUDGET_USD", "10")
+    monkeypatch.setenv("NIGHTOPS_INPUT_USD_PER_MILLION", "1")
+    monkeypatch.setenv("NIGHTOPS_OUTPUT_USD_PER_MILLION", "2")
     s.init()
 
 def start():
@@ -40,7 +43,7 @@ j['phase']='verify'
 s.record(j,'test checkpoint')
 os._exit(17)
 """
-    assert subprocess.run([sys.executable,"-c",code],env=env,cwd=s.BASE,check=False).returncode==17
+    assert subprocess.run([sys.executable,"-c",code],env=env,cwd=s.BASE,check=False,timeout=30).returncode==17
     assert s.jobs()[0]["phase"]=="verify"
     assert s.jobs()[0]["events"][-1]["message"]=="test checkpoint"
 
@@ -86,7 +89,7 @@ def test_fixture_agents_and_checkpoint(tmp_path):
 
 def test_rate_limit_backoff_and_budget(monkeypatch):
     j=s.get(start()["id"])
-    j.update(mode="live",phase="analysis",tokens_remaining=s.CALL_TOKENS*4)
+    j.update(mode="live",phase="analysis",tokens_remaining=s.CALL_TOKENS*4,cost_budget_usd=10)
     s.record(j,"live test")
     async def limited(_):
         raise s.RateLimitError("rate limited")
@@ -118,5 +121,104 @@ def test_fixture_environment_never_receives_provider_keys(monkeypatch):
         monkeypatch.setenv(key,"secret")
     assert not (s.PROVIDER_ENV & s.worker_env(dict(mode="fixture",phase="analysis")).keys())
     assert s.PROVIDER_ENV <= s.worker_env(dict(mode="live",phase="analysis")).keys()
+
+def test_provider_health_is_configuration_only(monkeypatch):
+    monkeypatch.setattr(s, "MODEL", "openai:test-model")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    assert s.provider_health()["status"] == "missing_credential"
+    monkeypatch.setenv("OPENAI_API_KEY", "private-test-key")
+    health = s.provider_health()
+    assert health["status"] == "configuration_ready"
+    assert "private-test-key" not in str(health)
+    monkeypatch.setenv("NIGHTOPS_COST_BUDGET_USD", "nan")
+    assert s.provider_health()["status"] == "invalid_budget"
+
+def test_conflicting_dispatch_is_rejected():
+    uid = start()["id"]
+    first, second = s.get(uid), s.get(uid)
+    first["in_flight"] = "scan"
+    s.record(first, "dispatched", "tool_call")
+    second["in_flight"] = "scan"
+    with pytest.raises(s.StateConflict):
+        s.record(second, "duplicate", "tool_call")
+    assert len(s.get(uid)["events"]) == 2
+
+def test_interrupted_live_call_not_replayed(monkeypatch):
+    uid = start()["id"]
+    j = s.get(uid)
+    j.update(mode="live", phase="analysis", in_flight="analysis")
+    s.record(j, "dispatched", "tool_call")
+    with TestClient(s.app):
+        result = s.get(uid)
+        assert result["phase"] == "failed"
+        assert "not replayed" in result["events"][-1]["message"]
+
+def test_cost_budget_fails_before_provider_call(monkeypatch):
+    j = s.get(start()["id"])
+    j.update(mode="live", phase="analysis", cost_budget_usd=0)
+    s.record(j, "test")
+    async def forbidden(_):
+        pytest.fail("provider called despite exhausted budget")
+    monkeypatch.setattr(s, "invoke", forbidden)
+    asyncio.run(s.tick(j))
+    assert s.get(j["id"])["phase"] == "failed"
+
+def test_patch_download_requires_approval():
+    uid = start()["id"]
+    with pytest.raises(s.HTTPException) as error:
+        asyncio.run(s.artifact(uid, "patch"))
+    assert error.value.status_code == 404
+
+
+def test_pausing_interrupted_live_call_never_replays():
+    uid = start()["id"]
+    j = s.get(uid)
+    j.update(mode="live", phase="analysis", in_flight="analysis")
+    s.record(j, "dispatched")
+    result = asyncio.run(s.control(uid, s.Action(action="pause")))
+    assert result["phase"] == "failed"
+    assert result["usage"]["unknown_calls"] == 1
+    assert "in_flight" not in result
+
+
+def test_paused_readonly_checkpoint_can_resume():
+    uid = start()["id"]
+    j = s.get(uid)
+    j["in_flight"] = "scan"
+    s.record(j, "dispatched")
+    assert asyncio.run(s.control(uid, s.Action(action="pause")))["paused"]
+    assert not s.get(uid).get("in_flight")
+    assert not asyncio.run(s.control(uid, s.Action(action="resume")))["paused"]
+
+
+def test_inflight_tick_does_not_reserve_or_dispatch(monkeypatch):
+    j = s.get(start()["id"])
+    j.update(mode="live", phase="analysis", in_flight="analysis")
+    s.record(j, "dispatched")
+    async def forbidden(_):
+        pytest.fail("duplicate dispatch")
+    monkeypatch.setattr(s, "invoke", forbidden)
+    asyncio.run(s.tick(j))
+    assert s.get(j["id"])["tokens_remaining"] == s.TOKEN_BUDGET
+
+
+def test_atomic_idle_check_rejects_second_start():
+    start()
+    other = dict(id="other", phase="scan", cycle=1, events=[])
+    with pytest.raises(s.StateConflict):
+        s.record(other, "start", require_idle=True)
+    assert len(s.jobs()) == 1
+
+
+def test_public_output_does_not_expose_agent_internals():
+    j = s.get(start()["id"])
+    j.update(analysis={"summary":"private"}, plan={"summary":"private"},
+             review="private", results=[{"review":"private"}])
+    assert "private" not in str(s.public(j))
+
+
+def test_invalid_model_identifier_rejected(monkeypatch):
+    monkeypatch.setattr(s, "MODEL", "openai:key=secret")
+    assert s.provider_health()["status"] == "invalid_model"
 
 
