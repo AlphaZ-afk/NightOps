@@ -1,0 +1,12 @@
+*
+!backend/
+!backend/**
+!.github/
+!.github/backend-test.Dockerfile
+backend/node_modules/
+backend/runs/
+backend/__pycache__/
+backend/.pytest_cache/
+backend/.env
+backend/.env.*
+backend/.npmrc

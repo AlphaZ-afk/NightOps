@@ -1,5 +1,5 @@
 """Single-worker, local Night Shift API. Never executes checkout scripts."""
-import asyncio, difflib, hashlib, json, os, sqlite3, time, uuid
+import asyncio, difflib, hashlib, json, math, os, re, sqlite3, time, uuid
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +18,28 @@ MODEL = os.getenv("OMEGA_MODEL", "")
 TOKEN_BUDGET = int(os.getenv("NIGHTOPS_TOKEN_BUDGET", "120000"))
 EXECUTION_BUDGET = int(os.getenv("NIGHTOPS_EXECUTION_SECONDS", "21660"))
 CALL_TOKENS = int(os.getenv("NIGHTOPS_CALL_TOKENS", "4096"))
-PROVIDER_ENV = {"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GROQ_API_KEY", "GOOGLE_API_KEY", "GEMINI_API_KEY"}
+PROVIDERS = {"openai": ("OPENAI_API_KEY",), "anthropic": ("ANTHROPIC_API_KEY",), "groq": ("GROQ_API_KEY",), "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY")}
+PROVIDER_ENV = {key for keys in PROVIDERS.values() for key in keys}
+ACTIVE = {}
+
+def provider_health():
+    vendor, separator, name = MODEL.partition(":")
+    if not separator or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", name) or vendor not in PROVIDERS:
+        return {"configured": False, "status": "invalid_model", "detail": "Set OMEGA_MODEL to a supported vendor:model."}
+    if not any(os.getenv(key) for key in PROVIDERS[vendor]):
+        return {"configured": False, "status": "missing_credential", "detail": "Set the corresponding provider credential."}
+    try:
+        budget = float(os.getenv("NIGHTOPS_COST_BUDGET_USD", ""))
+        input_rate = float(os.getenv("NIGHTOPS_INPUT_USD_PER_MILLION", ""))
+        output_rate = float(os.getenv("NIGHTOPS_OUTPUT_USD_PER_MILLION", ""))
+        if not all(math.isfinite(x) and x > 0 for x in (budget, input_rate, output_rate)):
+            raise ValueError()
+    except ValueError:
+        return {"configured": False, "status": "invalid_budget", "detail": "Set positive cost budget and input/output token rates."}
+    return {"configured": True, "status": "configuration_ready", "detail": "Configuration only; provider connectivity has not been checked."}
+
+def cost_reservation():
+    return CALL_TOKENS * max(float(os.environ["NIGHTOPS_INPUT_USD_PER_MILLION"]), float(os.environ["NIGHTOPS_OUTPUT_USD_PER_MILLION"])) / 1_000_000
 
 TERMINAL = {"complete","failed","stopped","declined","approved"}
 def now():
@@ -40,15 +61,34 @@ def get(uid):
         raise HTTPException(404, "Unknown run")
     return json.loads(row[0])
 
-def record(j, message):
-    j["events"].append({"at":now(),"cycle":j["cycle"],"message":message})
+class StateConflict(Exception):
+    pass
+
+def record(j, message, kind="progress", require_idle=False):
+    j["events"].append({"at":now(),"cycle":j["cycle"],"type":kind,"phase":j["phase"],"message":message})
     with closing(sqlite3.connect(DB)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT body FROM jobs WHERE id=?", (j["id"],)).fetchone()
+        previous = json.loads(row[0]) if row else None
+        if require_idle:
+            for (body,) in db.execute("SELECT body FROM jobs"):
+                existing = json.loads(body)
+                if existing["phase"] not in TERMINAL | {"approval"}:
+                    db.rollback()
+                    raise StateConflict("Another run is active")
+        if previous is not None and len(previous["events"]) != len(j["events"])-1:
+            db.rollback()
+            raise StateConflict("Run changed concurrently")
         db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?)",(j["id"],json.dumps(j)))
         db.commit()
-    log = STORE / (j["id"]+".jsonl")
-    tmp = log.with_suffix(".tmp")
-    tmp.write_text("".join(json.dumps(e)+"\n" for e in j["events"]),encoding="utf8")
-    tmp.replace(log)
+    # SQLite is authoritative; JSONL is a best-effort derived artifact.
+    try:
+        log = STORE / (j["id"]+".jsonl")
+        tmp = log.with_suffix(".tmp")
+        tmp.write_text("".join(json.dumps(e)+"\n" for e in j["events"]),encoding="utf8")
+        tmp.replace(log)
+    except OSError:
+        pass
 
 def patch(selected):
     chunks=[]
@@ -72,7 +112,7 @@ def worker_env(j):
     if j["mode"]=="live" and j["phase"] in {"analysis","triage","review"}:
         allowed.update({"OMEGA_MODEL"} | PROVIDER_ENV)
     env={k:v for k,v in os.environ.items() if k.upper() in allowed}
-    env.update(OMEGA_TELEMETRY="0",DO_NOT_TRACK="1",OTEL_SDK_DISABLED="true",OMEGA_NO_UPDATE_CHECK="1")
+    env.update(OMEGA_TELEMETRY="0",DO_NOT_TRACK="1",OTEL_SDK_DISABLED="true",OMEGA_NO_UPDATE_CHECK="1",OMEGA_TRACE_EXPORT_MODE="off")
     return env
 
 async def invoke(j):
@@ -85,6 +125,7 @@ async def invoke(j):
     data["maxTokens"]=min(CALL_TOKENS, j.get("token_budget", TOKEN_BUDGET))
     p=await asyncio.create_subprocess_exec("node",str(BASE/"crew.mjs"),cwd=BASE,env=worker_env(j),
         stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE)
+    ACTIVE[j["id"]] = p
     try:
         timeout=min(150, max(0.01, j.get("deadline", time.time()+150)-time.time()))
         out,err=await asyncio.wait_for(p.communicate(json.dumps(data).encode()),timeout)
@@ -92,6 +133,7 @@ async def invoke(j):
         if p.returncode is None:
             p.kill()
             await p.wait()
+        ACTIVE.pop(j["id"], None)
     if p.returncode:
         if err.decode(errors="replace").strip().endswith("RATE_LIMIT"):
             raise RateLimitError("Provider rate limit")
@@ -169,7 +211,7 @@ def transition(j,out):
     if j["review"].split()[:1]==["PASS"] and j["verification"]["ok"]:
         j["diff"]=patch(j["selected"])
         j["digest"]=hashlib.sha256(j["diff"].encode()).hexdigest()
-    return cycle_end(j,"Omega reviewer · "+j["review"])
+    return cycle_end(j,"Omega review completed · "+("PASS" if j["review"].split()[:1]==["PASS"] else "HOLD"))
 
 async def tick(j):
     phase=j["phase"]
@@ -178,6 +220,8 @@ async def tick(j):
         record(j,"Scheduled rescan")
         return
     try:
+        if j.get("in_flight"):
+            return
         if time.time() >= j.get("deadline", float("inf")):
             j["phase"]="failed"
             record(j,"Execution budget exhausted.")
@@ -191,27 +235,53 @@ async def tick(j):
                 return
             j["tokens_remaining"]=remaining-CALL_TOKENS
             record(j,"Reserved token allowance for "+phase)
+        if phase in {"analysis", "triage", "review"} and j["mode"] == "live":
+            reserve = cost_reservation()
+            if j.get("cost_reserved_usd", 0) + reserve > j["cost_budget_usd"]:
+                j["phase"] = "failed"
+                record(j, "Cost budget exhausted.", "error")
+                return
+            j["cost_reserved_usd"] = j.get("cost_reserved_usd", 0) + reserve
+        j["in_flight"] = phase
+        record(j, "Phase dispatched.", "tool_call")
         out=await invoke(j)
         current=get(j["id"])
         if current["phase"]!=phase or current["paused"] or len(current["events"])!=len(j["events"]):
             return
+        j.pop("in_flight", None)
+        usage = out.get("usage")
+        if phase in {"analysis", "triage", "review"} and j["mode"] == "live":
+            if isinstance(usage, dict) and all(type(usage.get(k)) == int and usage[k] >= 0 for k in ("inputTokens", "outputTokens")):
+                j["usage"]["inputTokens"] += usage["inputTokens"]
+                j["usage"]["outputTokens"] += usage["outputTokens"]
+                j["usage"]["reported_calls"] += 1
+            else:
+                j["usage"]["unknown_calls"] += 1
         message=transition(j,out)
         j["attempt"]=0
-        record(j,message)
+        kind = "planning_summary" if phase == "triage" else "observation" if phase in {"scan", "verify", "review"} else "progress"
+        record(j,message,kind)
+        if j["phase"] in TERMINAL | {"approval"}:
+            record(j, "Run finished or awaiting export approval.", "final_report")
+    except StateConflict:
+        return
     except (RuntimeError,ValueError,OSError,TimeoutError,IndexError,KeyError,TypeError) as exc:
         j=get(j["id"])
         if j["phase"]!=phase or j["paused"]:
             return
+        j.pop("in_flight", None)
+        if phase in {"analysis", "triage", "review"} and j["mode"] == "live":
+            j.setdefault("usage", {"inputTokens":0,"outputTokens":0,"reported_calls":0,"unknown_calls":0})["unknown_calls"] += 1
         j["attempt"]+=1
         j["due"]=time.time()+(min(300, 5 * 2 ** (j["attempt"]-1)) if isinstance(exc, RateLimitError) else 5*j["attempt"])
         if j["attempt"]>=3:
             j["phase"]="failed"
-        record(j,f"{phase} attempt {j['attempt']} failed ({type(exc).__name__}).")
+        record(j,f"{phase} attempt {j['attempt']} failed ({type(exc).__name__}).", "error")
 
 async def worker():
     while True:
         for j in jobs():
-            if j["phase"] in TERMINAL|{"approval"} or j["paused"] or j["due"]>time.time():
+            if j["phase"] in TERMINAL|{"approval"} or j["paused"] or j.get("in_flight") or j["due"]>time.time():
                 continue
             if j["root"]!=str(ROOT) or j["model"]!=(MODEL if j["mode"]=="live" else "scripted"):
                 j["paused"]=True
@@ -224,7 +294,14 @@ async def worker():
 async def lifespan(app):
     init()
     for j in jobs():
-        if j["phase"] not in TERMINAL|{"approval"} and not j["paused"]:
+        if j.get("in_flight") and j["phase"] not in TERMINAL:
+            phase = j.pop("in_flight")
+            if j["mode"] == "live" and phase in {"analysis", "triage", "review"}:
+                j["phase"] = "failed"
+                record(j, "Interrupted provider call has unknown outcome; not replayed.", "error")
+            else:
+                record(j, "Server restart · resuming read-only checkpoint " + phase)
+        elif j["phase"] not in TERMINAL|{"approval"} and not j["paused"]:
             record(j,"Server restart · resuming checkpoint "+j["phase"])
     task=asyncio.create_task(worker())
     yield
@@ -243,17 +320,23 @@ class Start(BaseModel):
     mode:Literal["fixture","live"]
     overnight:bool=False
 
+@app.get("/api/provider/health")
+async def health():
+    return provider_health()
+
 @app.get("/api/runs")
 async def listing():
     return dict(root=ROOT.name,model=MODEL,runs=[public(j) for j in jobs()[:30]])
 
 def public(j):
-    return {k:v for k,v in j.items() if k not in {"root","scan","selected","last"}}
+    result = {k:v for k,v in j.items() if k not in {"root","scan","selected","last","analysis","plan","review","results"}}
+    result["results"] = [{k:entry[k] for k in ("at", "cycle") if k in entry} for entry in j.get("results", [])]
+    return result
 
 @app.post("/api/runs")
 async def start(body:Start):
-    if body.mode=="live" and not MODEL:
-        raise HTTPException(409,"Configure OMEGA_MODEL first")
+    if body.mode=="live" and not provider_health()["configured"]:
+        raise HTTPException(409,provider_health()["detail"])
     if body.overnight and body.mode!="live":
         raise HTTPException(409,"Overnight requires a live provider")
     if any(j["phase"] not in TERMINAL|{"approval"} for j in jobs()):
@@ -261,8 +344,13 @@ async def start(body:Start):
     j=dict(id=uuid.uuid4().hex,root=str(ROOT),mode=body.mode,model=MODEL if body.mode=="live" else "scripted",
            phase="scan",cycle=1,until=time.time()+(21660 if body.overnight else 0),due=0,
            paused=False,events=[],results=[],attempt=0,diff="",token_budget=TOKEN_BUDGET,
-           tokens_remaining=TOKEN_BUDGET,deadline=time.time()+EXECUTION_BUDGET)
-    record(j,"Started · "+j["model"]+" · "+ROOT.name)
+           tokens_remaining=TOKEN_BUDGET,deadline=time.time()+EXECUTION_BUDGET,
+           policy="read_only_patch_export",cost_budget_usd=float(os.environ["NIGHTOPS_COST_BUDGET_USD"]) if body.mode=="live" else 0,
+           cost_reserved_usd=0,usage={"inputTokens":0,"outputTokens":0,"reported_calls":0,"unknown_calls":0})
+    try:
+        record(j,"Started · "+j["model"]+" · "+ROOT.name, require_idle=True)
+    except StateConflict:
+        raise HTTPException(409,"Finish the current scan first")
     return public(j)
 
 class Action(BaseModel):
@@ -277,6 +365,7 @@ async def control(uid:str,body:Action):
         raise HTTPException(409,"Already finished")
     if action=="stop":
         j.update(phase="stopped",paused=False)
+        j.pop("in_flight", None)
     elif j["phase"]=="approval" and action in {"approve","decline"}:
         if action=="approve":
             try:
@@ -287,10 +376,28 @@ async def control(uid:str,body:Action):
                 raise HTTPException(409,"Stale patch. Start a new scan.")
         j["phase"]="approved" if action=="approve" else "declined"
     elif action in {"pause","resume"} and j["phase"]!="approval":
-        j["paused"]=action=="pause"
+        if action=="pause" and j.get("in_flight"):
+            phase=j.pop("in_flight")
+            if j["mode"]=="live" and phase in {"analysis","triage","review"}:
+                j["phase"]="failed"
+                j["usage"]["unknown_calls"]+=1
+            else:
+                j["paused"]=True
+        else:
+            j["paused"]=action=="pause"
     else:
         raise HTTPException(409,"Invalid action")
-    record(j,"Operator · "+action)
+    try:
+        record(j,"Operator · "+action)
+    except StateConflict:
+        raise HTTPException(409,"Run changed concurrently; refresh and retry")
+    if action in {"pause","stop"}:
+        process=ACTIVE.get(uid)
+        if process and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
     return public(j)
 
 @app.get("/api/runs/{uid}/{artifact}")
