@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from sonar_client import SonarClient
 
 BASE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("NIGHTOPS_ROOT", BASE.parent / "app")).resolve(strict=True)
@@ -115,11 +116,30 @@ def worker_env(j):
     env.update(OMEGA_TELEMETRY="0",DO_NOT_TRACK="1",OTEL_SDK_DISABLED="true",OMEGA_NO_UPDATE_CHECK="1",OMEGA_TRACE_EXPORT_MODE="off")
     return env
 
+def sonar_scan():
+    token = os.getenv("SONAR_TOKEN", "")
+    project = os.getenv("SONAR_PROJECT_KEY", "AlphaZ-afk_NightOps")
+    branch = os.getenv("SONAR_BRANCH", "main")
+    with SonarClient(token) as client:
+        findings = client.fetch_findings(project, branch=branch)
+        gate = client.fetch_quality_gate(project, branch=branch)
+    severity = {"BLOCKER": 0, "CRITICAL": 1, "MAJOR": 2, "MINOR": 3, "INFO": 4}
+    findings.sort(key=lambda item: (severity.get(item.get("severity"), 5), item["key"]))
+    return {"candidates": findings, "quality_gate": gate, "project": project, "branch": branch}
+
 async def invoke(j):
     phase=j["phase"]
-    data=dict(root=str(ROOT),phase=phase,mode=j["mode"],selected=j.get("selected",[]))
+    if phase == "scan" and j.get("source") == "sonarqube":
+        return await asyncio.to_thread(sonar_scan)
+    data=dict(root=str(ROOT),phase=phase,mode=j["mode"],selected=j.get("selected",[]),source=j.get("source"))
     if phase in {"analysis", "triage"}:
-        data["payload"]={"candidates":j["scan"]["candidates"], "analysis":j.get("analysis")}
+        candidates = j["scan"]["candidates"]
+        if j.get("source") == "sonarqube":
+            # Bound model input; the remainder are retained in the deterministic task list.
+            candidates = [{k: (v[:300] if isinstance(v, str) else v) for k, v in row.items()
+                           if k in {"key", "file", "line", "severity", "rule", "message", "type"}}
+                          for row in candidates[:10]]
+        data["payload"]={"candidates":candidates, "analysis":j.get("analysis")}
     if phase=="review":
         data["payload"]={"selected":data["selected"],"analysis":j.get("analysis"),"plan":j.get("plan"),"compiler":j["verification"]}
     data["maxTokens"]=min(CALL_TOKENS, j.get("token_budget", TOKEN_BUDGET))
@@ -168,6 +188,15 @@ def cycle_end(j, result):
 
 def transition(j,out):
     phase=j["phase"]
+    if phase=="scan" and j.get("source") == "sonarqube":
+        j["scan"] = out
+        j["quality_gate"] = out["quality_gate"]
+        if not out["candidates"]:
+            j["tasks"] = []
+            j["phase"] = "complete"
+            return "SonarQube scan completed with no unresolved issues."
+        j["phase"] = "analysis"
+        return f"SonarQube scan retrieved {len(out['candidates'])} unresolved issues."
     if phase=="scan":
         j["scan"]=out
         rows=out["candidates"]
@@ -192,9 +221,21 @@ def transition(j,out):
         if isinstance(plan,dict):
             j["plan"]=plan
         rows=j["scan"]["candidates"]
-        if not isinstance(ids,list) or len(ids)>10 or not all(type(i)==int and 0<=i<len(rows) for i in ids):
+        limit = min(10, len(rows)) if j.get("source") == "sonarqube" else len(rows)
+        if not isinstance(ids,list) or len(ids)>10 or not all(type(i)==int and 0<=i<limit for i in ids):
             raise ValueError("Invalid selection")
         j["selected"]=[rows[i] for i in dict.fromkeys(ids)]
+        if j.get("source") == "sonarqube":
+            selected = {i for i in ids}
+            ordered = [i for i in range(len(rows)) if i in selected] + [i for i in range(len(rows)) if i not in selected]
+            j["tasks"] = [dict(issue_id=rows[i]["key"], file=rows[i].get("file"),
+                line=rows[i].get("line"), severity=rows[i].get("severity"), rule=rows[i].get("rule"),
+                message=rows[i].get("message"), priority=rank + 1,
+                verification=["Confirm issue " + rows[i]["key"] + " is resolved in a fresh SonarQube analysis",
+                              "Run relevant project tests and verify the quality gate"])
+                for rank, i in enumerate(ordered)]
+            j["phase"] = "complete"
+            return f"Planner prioritized {len(j['tasks'])} repair tasks; execution disabled."
         if not ids:
             return cycle_end(j,"Triage deferred all findings.")
         j["phase"]="verify"
@@ -319,6 +360,7 @@ async def local(request:Request,call_next):
 class Start(BaseModel):
     mode:Literal["fixture","live"]
     overnight:bool=False
+    source:Literal["compiler","sonarqube"]="compiler"
 
 @app.get("/api/provider/health")
 async def health():
@@ -337,11 +379,13 @@ def public(j):
 async def start(body:Start):
     if body.mode=="live" and not provider_health()["configured"]:
         raise HTTPException(409,provider_health()["detail"])
+    if body.source == "sonarqube" and (body.overnight or not os.getenv("SONAR_TOKEN")):
+        raise HTTPException(409, "SonarQube requires SONAR_TOKEN and does not support overnight mode")
     if body.overnight and body.mode!="live":
         raise HTTPException(409,"Overnight requires a live provider")
     if any(j["phase"] not in TERMINAL|{"approval"} for j in jobs()):
         raise HTTPException(409,"Finish the current scan first")
-    j=dict(id=uuid.uuid4().hex,root=str(ROOT),mode=body.mode,model=MODEL if body.mode=="live" else "scripted",
+    j=dict(id=uuid.uuid4().hex,root=str(ROOT),mode=body.mode,source=body.source,model=MODEL if body.mode=="live" else "scripted",
            phase="scan",cycle=1,until=time.time()+(21660 if body.overnight else 0),due=0,
            paused=False,events=[],results=[],attempt=0,diff="",token_budget=TOKEN_BUDGET,
            tokens_remaining=TOKEN_BUDGET,deadline=time.time()+EXECUTION_BUDGET,
@@ -403,6 +447,8 @@ async def control(uid:str,body:Action):
 @app.get("/api/runs/{uid}/{artifact}")
 async def artifact(uid:str,artifact:str):
     j=get(uid)
+    if artifact == "sonar" and j.get("source") == "sonarqube":
+        return JSONResponse({"phase": j["phase"], "quality_gate": j.get("quality_gate"), "tasks": j.get("tasks", [])})
     if artifact=="patch" and j["phase"]=="approved":
         return PlainTextResponse(j["diff"])
     if artifact=="log":

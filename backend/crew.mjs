@@ -82,7 +82,9 @@ async function agent(){
   triage:['Planner','Select up to ten safe candidate indices based on scanner analysis. Return only JSON: {"indices":[0],"summary":"..."}.'],
   review:['Reviewer','Review the plan and compiler evidence. Return only JSON: {"verdict":"PASS or HOLD","summary":"..."}. PASS only when safe and no new diagnostics.']
  }
- const [name,instructions]=specs[data.phase]
+ let [name,instructions]=specs[data.phase]
+ if(data.source==='sonarqube' && data.phase==='analysis') instructions='Analyze the normalized SonarQube findings and summarize risks. Return only JSON: {"summary":"..."}.'
+ if(data.source==='sonarqube' && data.phase==='triage') instructions='Prioritize up to ten normalized SonarQube findings using the scanner analysis. Return only JSON: {"indices":[0],"summary":"..."}.'
  const fixture=data.mode==='fixture'
  const input=JSON.stringify(data.payload)
  const outputLimit=Math.min(512,Math.floor(data.maxTokens/4))
