@@ -396,6 +396,8 @@ def morning_report(j):
         "findings": j.get("scan", {}).get("candidates", []),
         "proposed_fixes": j.get("tasks", []),
         "verification": j.get("verification"), "quality_gate": j.get("quality_gate"),
+        "repair_verification": [repair_public(job) for job in repair_orchestrator().list_jobs()
+                                if job.get('run_id') == j['id']],
         "failures": [e for e in j.get("events", []) if e.get("type") == "error"],
         "costs": {"reserved_usd": j.get("cost_reserved_usd", 0), "usage": j.get("usage", {})},
         "pending_approvals": ([{"digest": j.get("digest"), "kind": "patch"}]
@@ -495,7 +497,7 @@ async def artifact(uid:str,artifact:str):
         # JSON fenced blocks preserve actual structured evidence rather than inferred results.
         sections = ["# NightOps morning report", "Run: " + j["id"], "Phase: " + j["phase"], report["execution"]]
         for title, key in (("Findings", "findings"), ("Proposed fixes", "proposed_fixes"),
-                           ("Verification", "verification"), ("Quality gate", "quality_gate"),
+                           ("Verification", "verification"), ("Repair verification", "repair_verification"), ("Quality gate", "quality_gate"),
                            ("Failures", "failures"), ("Costs", "costs"),
                            ("Pending approvals", "pending_approvals"), ("Events", "events")):
             sections.append("## " + title + "\n\n```json\n" + json.dumps(report[key], indent=2, ensure_ascii=True).replace("`", "\\u0060") + "\n```")
@@ -584,7 +586,7 @@ def planned_repair(body):
 def create_repair_job(body: RepairSubmission):
     task = planned_repair(body)
     orchestrator = repair_orchestrator()
-    return repair_public(orchestrator.get(orchestrator.submit(task)))
+    return repair_public(orchestrator.get(orchestrator.submit(task, run_id=body.run_id)))
 
 
 @app.get('/api/repair-jobs')

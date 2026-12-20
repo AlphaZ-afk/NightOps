@@ -1,12 +1,15 @@
 """Offline orchestration tests using explicitly named workspace and executor doubles."""
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 try:
     from backend import worker_orchestrator as worker
+    from backend import patch_verifier
 except ModuleNotFoundError:
     import worker_orchestrator as worker
+    import patch_verifier
 
 
 class FakeWorkspace:
@@ -46,6 +49,26 @@ class FakeExecutor:
         self.cancelled.append(execution_id)
 
 
+class FakeVerifier:
+    def __init__(self, statuses=None):
+        self.statuses = list(statuses or ['passed'])
+        self.calls = 0
+
+    def baseline(self, task, workspace, execution_id):
+        return {'status': 'passed', 'base_commit': workspace.base_commit, 'execution_id': execution_id,
+                'criteria': list(task.verification_criteria),
+                'results': [{'criterion': c, 'status': 'passed'} for c in task.verification_criteria]}
+
+    def verify(self, task, workspace, execution_id, patch, baseline):
+        status = self.statuses[min(self.calls, len(self.statuses) - 1)]
+        self.calls += 1
+        result = patch_verifier.evidence(task, workspace.base_commit, execution_id, patch, baseline,
+            [{'criterion': c, 'status': status} for c in task.verification_criteria], {}, status=status)
+        result['review'] = {'status': status, 'base_commit': workspace.base_commit,
+                            'execution_id': execution_id, 'patch_digest': result['patch_digest']}
+        return result
+
+
 class WorkerOrchestratorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -53,7 +76,8 @@ class WorkerOrchestratorTests(unittest.TestCase):
         self.database = Path(self.temp.name) / 'jobs.sqlite'
         self.executor = FakeExecutor()
         self.worker = worker.WorkerOrchestrator(self.database, FakeWorkspace, self.executor, max_attempts=2,
-                                                workspace_recover=lambda directory: self.executor.calls[-1][1])
+                                                workspace_recover=lambda directory: self.executor.calls[-1][1],
+                                                verifier=FakeVerifier())
         self.task = worker.RepairTask('issue-1', ('src/main.py',), 'Repair', ('Run tests',))
 
     def test_success_approval_and_duplicate_dispatch(self):
@@ -132,6 +156,94 @@ class WorkerOrchestratorTests(unittest.TestCase):
         workspace.patch = b'modified'
         with self.assertRaises(worker.StateConflict):
             self.worker.delivery(job)
+
+    def test_regression_and_timeout_exhaust_retries_with_durable_evidence(self):
+        for status in ('failed', 'timeout'):
+            self.worker.verifier = FakeVerifier([status])
+            job = self.worker.submit(self.task)
+            self.worker.dispatch(job)
+            self.assertEqual(self.worker.get(job)['state'], 'failed')
+            checkpoints = [e for e in self.worker.events(job) if e['event'] == 'verification_checkpoint']
+            self.assertEqual(len(checkpoints), 3)
+            self.assertEqual(checkpoints[-1]['details']['evidence']['results'][0]['status'], status)
+            reopened = worker.WorkerOrchestrator(self.database, FakeWorkspace)
+            self.assertEqual(len([e for e in reopened.events(job) if e['event'] == 'verification_checkpoint']), 3)
+
+    def test_correction_and_stale_or_missing_evidence(self):
+        self.worker.verifier = FakeVerifier(['failed', 'passed'])
+        job = self.worker.submit(self.task)
+        self.worker.dispatch(job)
+        record = self.worker.get(job)
+        self.assertEqual(record['state'], 'awaiting_approval')
+        evidence = json.loads(record['verification_evidence'])
+        for alteration in ('stale', 'not_executed', 'missing'):
+            changed = json.loads(record['verification_evidence'])
+            if alteration == 'stale':
+                changed['baseline']['execution_id'] = 'old'
+            elif alteration == 'not_executed':
+                changed['results'][0]['status'] = 'not_executed'
+            else:
+                changed['review'] = None
+            self.assertFalse(patch_verifier.is_approved(changed, self.task, record['base_commit'],
+                                                        record['execution_id'], record['patch_digest']))
+        self.assertTrue(patch_verifier.is_approved(evidence, self.task, record['base_commit'],
+                                                   record['execution_id'], record['patch_digest']))
+
+    def test_all_evidence_statuses_must_explicitly_pass(self):
+        job = self.worker.submit(self.task)
+        self.worker.dispatch(job)
+        record = self.worker.get(job)
+        original = json.loads(record['verification_evidence'])
+        for section in ('overall', 'baseline', 'baseline_result', 'result', 'review'):
+            for status in ('failed', 'timeout', 'timed_out', 'incomplete', 'cancelled', 'not_executed', None):
+                with self.subTest(section=section, status=status):
+                    changed = json.loads(record['verification_evidence'])
+                    target = {'overall': changed, 'baseline': changed['baseline'],
+                              'baseline_result': changed['baseline']['results'][0],
+                              'result': changed['results'][0], 'review': changed['review']}[section]
+                    if status is None:
+                        target.pop('status')
+                    else:
+                        target['status'] = status
+                    self.assertFalse(patch_verifier.is_approved(changed, self.task, record['base_commit'],
+                                                               record['execution_id'], record['patch_digest']))
+        self.assertTrue(patch_verifier.is_approved(original, self.task, record['base_commit'],
+                                                  record['execution_id'], record['patch_digest']))
+
+    def test_failed_baseline_and_overall_block_approval_and_delivery(self):
+        for section in ('baseline', 'overall'):
+            with self.subTest(section=section):
+                job = self.worker.submit(self.task)
+                self.worker.dispatch(job)
+                record = self.worker.get(job)
+                original = json.loads(record['verification_evidence'])
+                changed = json.loads(record['verification_evidence'])
+                (changed['baseline'] if section == 'baseline' else changed)['status'] = 'failed'
+                with self.worker._connect() as db:
+                    db.execute('UPDATE worker_jobs SET verification_evidence=? WHERE id=?',
+                               (json.dumps(changed), job))
+                with self.assertRaises(worker.StateConflict):
+                    self.worker.approve(job, record['patch_digest'], record['execution_id'])
+                with self.worker._connect() as db:
+                    db.execute('UPDATE worker_jobs SET verification_evidence=? WHERE id=?',
+                               (json.dumps(original), job))
+                self.worker.approve(job, record['patch_digest'], record['execution_id'])
+                with self.worker._connect() as db:
+                    db.execute('UPDATE worker_jobs SET verification_evidence=? WHERE id=?',
+                               (json.dumps(changed), job))
+                with self.assertRaises(worker.StateConflict):
+                    self.worker.delivery(job)
+
+    def test_disabled_verifier_never_fabricates_success(self):
+        workspace = FakeWorkspace(self.task)
+        verifier = patch_verifier.DisabledVerifier()
+        baseline = verifier.baseline(self.task, workspace, 'execution')
+        result = verifier.verify(self.task, workspace, 'execution', workspace.patch, baseline)
+        self.assertEqual(result['status'], 'not_executed')
+        self.assertEqual(result['baseline']['status'], 'not_executed')
+        self.assertEqual(result['review']['status'], 'not_executed')
+        self.assertFalse(patch_verifier.is_approved(result, self.task, workspace.base_commit,
+                                                    'execution', result['patch_digest']))
 
     def test_default_executor_is_disabled(self):
         orchestrator = worker.WorkerOrchestrator(self.database, FakeWorkspace)

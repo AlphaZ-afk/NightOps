@@ -39,9 +39,11 @@ def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
         def cancel(self, execution_id):
             self.cancelled = execution_id
 
+    from test_worker_orchestrator import FakeVerifier
     executor = ExecutorDouble()
     orchestrator = WorkerOrchestrator(tmp_path / 'repair.db', WorkspaceDouble, executor,
-                                      workspace_recover=lambda directory: executor.workspace)
+                                      workspace_recover=lambda directory: executor.workspace,
+                                      verifier=FakeVerifier())
     monkeypatch.setattr(s, 'repair_orchestrator', lambda: orchestrator)
     backend = tmp_path / 'backend'
     backend.mkdir()
