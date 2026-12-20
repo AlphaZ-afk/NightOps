@@ -36,9 +36,11 @@ A job object contains `id`, `task` (object with `issue_id`, `permitted_paths`,
 `repair_instructions`, `verification_criteria`), `state`, `execution_id`,
 `attempts`, `max_attempts`, `patch_digest`, `base_commit`,
 `verification_evidence`, `active`, `created_at`, and `updated_at`. Nullable
-verification fields are populated only after patch validation. Evidence has
-`patch_validation`, `verified_at`, `criteria` and `criteria_status`; currently
-`criteria_status` is always `not_executed`. `active` is a durable integer flag,
+verification fields are populated after a verification checkpoint. Evidence binds
+baseline, per-criterion results and review to the execution, base and patch.
+Missing, failed, stale or unexecuted evidence cannot authorize approval or delivery.
+The production verifier and reviewer are disabled pending operational isolation;
+no verification command is currently executed. `active` is a durable integer flag,
 not a live process health check. Workspace filesystem paths are not returned.
 
 Each event has `sequence`, `job_id`, `at`, `event` and structured `details`.

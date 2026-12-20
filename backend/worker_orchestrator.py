@@ -18,9 +18,11 @@ from typing import Protocol
 try:
     from .tirion_worker import RepairTask, WorkerDisabledError
     from .repair_workspace import RepairWorkspace
+    from .patch_verifier import DisabledVerifier, is_approved
 except ImportError:
     from tirion_worker import RepairTask, WorkerDisabledError
     from repair_workspace import RepairWorkspace
+    from patch_verifier import DisabledVerifier, is_approved
 
 
 STATES = frozenset({"queued", "preparing", "running", "verifying", "awaiting_approval",
@@ -79,15 +81,16 @@ class WorkerOrchestrator:
     """
 
     def __init__(self, database: str | Path, workspace_factory, executor: WorkerExecutor | None = None,
-                 *, max_attempts: int = 3, workspace_recover=None):
-        if type(max_attempts) is not int or not 1 <= max_attempts <= 10:
-            raise ValueError("max_attempts must be between 1 and 10")
+                 *, max_attempts: int = 3, workspace_recover=None, verifier=None):
+        if type(max_attempts) is not int or not 1 <= max_attempts <= 3:
+            raise ValueError("max_attempts must be between 1 and 3")
         self.database = str(database)
         if self.database == ":memory:":
             raise ValueError("A durable database file is required")
         self.workspace_factory = workspace_factory
         self.workspace_recover = workspace_recover
         self.executor = executor if executor is not None else DisabledExecutor()
+        self.verifier = verifier if verifier is not None else DisabledVerifier()
         self.max_attempts = max_attempts
         with self._connect() as db:
             db.executescript("""
@@ -106,7 +109,8 @@ class WorkerOrchestrator:
             db.execute("BEGIN IMMEDIATE")
             columns = {row['name'] for row in db.execute('PRAGMA table_info(worker_jobs)')}
             for name, kind in (("patch_digest", "TEXT"), ("base_commit", "TEXT"),
-                               ("verification_evidence", "TEXT"), ("active", "INTEGER NOT NULL DEFAULT 0")):
+                               ("verification_evidence", "TEXT"), ("active", "INTEGER NOT NULL DEFAULT 0"),
+                               ("run_id", "TEXT")):
                 if name not in columns:
                     db.execute(f'ALTER TABLE worker_jobs ADD COLUMN {name} {kind}')
             db.commit()
@@ -126,7 +130,7 @@ class WorkerOrchestrator:
         db.execute("INSERT INTO worker_events(job_id, at, event, details) VALUES (?, ?, ?, ?)",
                    (job_id, _now(), event, json.dumps(details, sort_keys=True)))
 
-    def submit(self, task: RepairTask) -> str:
+    def submit(self, task: RepairTask, *, run_id: str | None = None) -> str:
         if not isinstance(task, RepairTask):
             raise TypeError("task must be a RepairTask")
         job_id, now = uuid.uuid4().hex, _now()
@@ -134,6 +138,7 @@ class WorkerOrchestrator:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO worker_jobs(id, task, state, execution_id, attempts, max_attempts, workspace_directory, created_at, updated_at) VALUES (?, ?, 'queued', NULL, 0, ?, NULL, ?, ?)",
                        (job_id, json.dumps(asdict(task)), self.max_attempts, now, now))
+            db.execute('UPDATE worker_jobs SET run_id=? WHERE id=?', (run_id, job_id))
             self._event(db, job_id, "submitted", {"state": "queued"})
             db.commit()
         return job_id
@@ -196,6 +201,15 @@ class WorkerOrchestrator:
         if (job['execution_id'] != execution_id or job['patch_digest'] != digest or
                 not digest or not job['base_commit'] or not job['verification_evidence']):
             raise StateConflict('Approval does not match verified execution and patch')
+        try:
+            data = json.loads(job['task'])
+            task = RepairTask(data['issue_id'], tuple(data['permitted_paths']),
+                              data['repair_instructions'], tuple(data['verification_criteria']))
+            evidence = json.loads(job['verification_evidence'])
+        except (ValueError, TypeError, KeyError):
+            raise StateConflict('Invalid verification evidence')
+        if not is_approved(evidence, task, job['base_commit'], execution_id, digest):
+            raise StateConflict('Verification criteria or review not satisfied')
         if self.workspace_recover is None or not job['workspace_directory']:
             raise StateConflict('Workspace recovery unavailable')
         workspace = self.workspace_recover(job['workspace_directory'])
@@ -250,31 +264,59 @@ class WorkerOrchestrator:
                               data["repair_instructions"], tuple(data["verification_criteria"]))
             workspace = self.workspace_factory(task)
             workspace.create_workspace()
-            self._transition(job_id, state, "running", execution_id=execution_id,
-                             workspace_directory=str(workspace.directory))
-            state = "running"
-            self.executor.execute(task, workspace, execution_id)
-            self._transition(job_id, state, "verifying", execution_id=execution_id)
-            state = "verifying"
-            patch = workspace.generate_patch()
-            workspace.validate_patch(patch)
-            digest = hashlib.sha256(patch).hexdigest()
             base = workspace.base_commit
             if not isinstance(base, str) or not base:
                 raise ValueError('Workspace base commit missing')
-            evidence = json.dumps({'patch_validation': 'passed', 'verified_at': _now(),
-                                   'criteria': list(task.verification_criteria),
-                                   'criteria_status': 'not_executed'}, sort_keys=True)
+            baseline = self.verifier.baseline(task, workspace, execution_id)
             with self._connect() as db:
                 db.execute('BEGIN IMMEDIATE')
-                changed = db.execute("UPDATE worker_jobs SET patch_digest=?, base_commit=?, verification_evidence=? WHERE id=? AND state='verifying' AND execution_id=?",
-                                     (digest, base, evidence, job_id, execution_id)).rowcount
-                if changed != 1:
-                    raise StateConflict('Verification checkpoint changed')
-                self._event(db, job_id, 'patch_verified', {'digest': digest, 'base_commit': base,
-                                                           'execution_id': execution_id, 'evidence': json.loads(evidence)})
+                self._event(db, job_id, 'verification_baseline', {'execution_id': execution_id, 'base_commit': base, 'evidence': baseline})
                 db.commit()
-            self._transition(job_id, state, "awaiting_approval", execution_id=execution_id)
+            self._transition(job_id, state, "running", execution_id=execution_id,
+                             workspace_directory=str(workspace.directory))
+            state = "running"
+            correction_task = task
+            previous_checks = sum(event['event'] == 'verification_checkpoint' for event in self.events(job_id))
+            for correction in range(max(0, 3 - previous_checks)):
+                current = self.get(job_id)
+                if current['state'] != state or current['execution_id'] != execution_id:
+                    raise StateConflict('Execution no longer active')
+                self.executor.execute(correction_task, workspace, execution_id)
+                if correction == 0:
+                    self._transition(job_id, state, "verifying", execution_id=execution_id)
+                    state = "verifying"
+                patch = workspace.generate_patch()
+                workspace.validate_patch(patch)
+                digest = hashlib.sha256(patch).hexdigest()
+                if workspace.base_commit != base:
+                    raise ValueError('Workspace base changed')
+                result = self.verifier.verify(task, workspace, execution_id, patch, baseline)
+                serialized = json.dumps(result, sort_keys=True)
+                if len(serialized.encode('utf-8')) > 65536:
+                    result = {'status': 'failed', 'reason': 'verification evidence exceeds limit',
+                              'review': {'status': 'not_executed'}}
+                    serialized = json.dumps(result, sort_keys=True)
+                with self._connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    changed = db.execute("UPDATE worker_jobs SET patch_digest=?, base_commit=?, verification_evidence=? WHERE id=? AND state='verifying' AND execution_id=?",
+                                         (digest, base, serialized, job_id, execution_id)).rowcount
+                    if changed != 1:
+                        raise StateConflict('Verification checkpoint changed')
+                    self._event(db, job_id, 'verification_checkpoint', {'attempt': previous_checks + correction + 1, 'execution_id': execution_id, 'evidence': result})
+                    db.commit()
+                if is_approved(result, task, base, execution_id, digest):
+                    self._transition(job_id, state, "awaiting_approval", execution_id=execution_id)
+                    break
+                # Missing or unexecuted verification cannot provide actionable feedback.
+                if not isinstance(result, dict) or not isinstance(result.get('review'), dict) or result['review'].get('status') == 'not_executed':
+                    self._transition(job_id, state, 'failed', execution_id=execution_id)
+                    break
+                feedback = serialized[:3000]
+                correction_task = RepairTask(task.issue_id, task.permitted_paths,
+                    (task.repair_instructions[:900] + '\nVerification failure evidence: ' + feedback)[:4096],
+                    task.verification_criteria)
+            else:
+                self._transition(job_id, state, 'failed', execution_id=execution_id)
         except StateConflict:
             raise
         except Exception:
