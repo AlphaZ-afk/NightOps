@@ -18,6 +18,73 @@ def isolated(tmp_path,monkeypatch):
 def start():
     return asyncio.run(s.start(s.Start(mode="fixture")))
 
+def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
+    from worker_orchestrator import WorkerOrchestrator
+
+    class WorkspaceDouble:
+        def __init__(self, task):
+            self.directory = tmp_path / 'fake-workspace'
+            self.base_commit = 'a' * 40
+            self.patch = b'fake patch'
+        def create_workspace(self):
+            return self.directory
+        def generate_patch(self):
+            return self.patch
+        def validate_patch(self, patch):
+            assert patch == self.patch
+
+    class ExecutorDouble:
+        def execute(self, task, workspace, execution_id):
+            self.workspace = workspace
+        def cancel(self, execution_id):
+            self.cancelled = execution_id
+
+    executor = ExecutorDouble()
+    orchestrator = WorkerOrchestrator(tmp_path / 'repair.db', WorkspaceDouble, executor,
+                                      workspace_recover=lambda directory: executor.workspace)
+    monkeypatch.setattr(s, 'repair_orchestrator', lambda: orchestrator)
+    backend = tmp_path / 'backend'
+    backend.mkdir()
+    monkeypatch.setattr(s, 'BASE', backend)
+    (tmp_path / 'src').mkdir()
+    (tmp_path / 'src' / 'a.py').write_text('value = 1')
+    monkeypatch.setenv('NIGHTOPS_REPAIR_ALLOWED_PATHS', '["src/a.py"]')
+    run_id = 'a' * 32
+    task = {'issue_id': 'issue-1', 'file': 'src/a.py', 'repair_instructions': 'Fix', 'verification': ['Run tests']}
+    original_get = s.get
+    monkeypatch.setattr(s, 'get', lambda uid: {'source': 'sonarqube', 'phase': 'complete', 'tasks': [task]}
+                        if uid == run_id else original_get(uid))
+    headers = {'origin': 'http://testserver'}
+    with TestClient(s.app) as client:
+        create = lambda: client.post('/api/repair-jobs', headers=headers,
+                                     json={'run_id': run_id, 'issue_id': 'issue-1'})
+        assert client.post('/api/repair-jobs', headers=headers, json={'run_id': run_id, 'issue_id': 'issue-1',
+                                                                      'permitted_paths': ['other']}).status_code == 422
+        job = create().json()['id']
+        assert client.get('/api/repair-jobs').json()['jobs'][0]['id'] == job
+        assert client.get('/api/repair-jobs/' + job).json()['state'] == 'queued'
+        assert client.get('/api/repair-jobs/' + job + '/events').json()['events'][0]['event'] == 'submitted'
+        assert client.post('/api/repair-jobs/' + job + '/cancel', headers=headers).json()['state'] == 'cancelled'
+        assert client.post('/api/repair-jobs/' + job + '/retry', headers=headers).status_code == 409
+        job = create().json()['id']
+        orchestrator.dispatch(job)
+        verified = orchestrator.get(job)
+        approval = {'patch_digest': verified['patch_digest'], 'execution_id': verified['execution_id']}
+        assert client.post('/api/repair-jobs/' + job + '/approve', headers=headers,
+                           json={**approval, 'execution_id': 'stale'}).status_code == 409
+        assert client.post('/api/repair-jobs/' + job + '/approve', headers=headers, json=approval).json()['state'] == 'completed'
+        assert client.get('/api/repair-jobs/' + job + '/patch').content == b'fake patch'
+        executor.workspace.patch = b'tampered'
+        assert client.get('/api/repair-jobs/' + job + '/patch').status_code == 409
+        rejected = create().json()['id']
+        orchestrator.dispatch(rejected)
+        assert client.post('/api/repair-jobs/' + rejected + '/reject', headers=headers).json()['state'] == 'failed'
+        assert client.post('/api/repair-jobs/' + rejected + '/retry', headers=headers).json()['state'] == 'queued'
+        assert client.get('/api/repair-jobs/missing/events').status_code == 404
+        monkeypatch.setenv('NIGHTOPS_REPAIR_ALLOWED_PATHS', '[]')
+        assert create().status_code == 422
+
+
 def test_permissions_and_stale_diff(tmp_path):
     f=tmp_path/"index.ts"
     f.write_bytes(b"import {A,B} from './m'\n")

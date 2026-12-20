@@ -7,8 +7,11 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictStr
 from sonar_client import SonarClient
+from worker_orchestrator import WorkerOrchestrator, StateConflict as WorkerStateConflict
+from tirion_worker import RepairTask, WorkerDisabledError
+from repair_workspace import RepairWorkspace, WorkspaceError
 
 BASE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("NIGHTOPS_ROOT", BASE.parent / "app")).resolve(strict=True)
@@ -245,6 +248,8 @@ def transition(j,out):
                 message=rows[i].get("message"), priority=rank + 1,
                 risk="low_candidate" if repair_priority(rows[i]) == 0 else "requires_assessment",
                 status="execution_disabled",
+                permitted_paths=[rows[i]["file"]] if repair_priority(rows[i]) < 2 else [],
+                repair_instructions=rows[i].get("message") or "Review the finding and determine an appropriate repair.",
                 verification=["Confirm issue " + rows[i]["key"] + " is resolved in a fresh SonarQube analysis",
                               "Run relevant project tests and verify the quality gate"])
                 for rank, i in enumerate(ordered)]
@@ -496,6 +501,140 @@ async def artifact(uid:str,artifact:str):
             sections.append("## " + title + "\n\n```json\n" + json.dumps(report[key], indent=2, ensure_ascii=True).replace("`", "\\u0060") + "\n```")
         return PlainTextResponse("\n\n".join(sections) + "\n")
     raise HTTPException(404)
+
+# Repair jobs are deliberately not dispatched by the server. Enabling a real
+# executor requires a separately reviewed isolation boundary and lifecycle.
+def repair_orchestrator():
+    def unavailable_workspace(task):
+        raise WorkerDisabledError('Repair execution is disabled')
+    return WorkerOrchestrator(STORE / 'repair_jobs.db', unavailable_workspace,
+                              workspace_recover=lambda directory: RepairWorkspace.recover(directory, BASE.parent))
+
+
+class RepairSubmission(BaseModel):
+    run_id: StrictStr
+    issue_id: StrictStr
+
+    class Config:
+        extra = 'forbid'
+
+
+class RepairApproval(BaseModel):
+    patch_digest: StrictStr
+    execution_id: StrictStr
+
+    class Config:
+        extra = 'forbid'
+
+
+def repair_public(job):
+    result = dict(job)
+    result['task'] = json.loads(result['task'])
+    if result['verification_evidence'] is not None:
+        result['verification_evidence'] = json.loads(result['verification_evidence'])
+    result.pop('workspace_directory', None)
+    return result
+
+
+def repair_call(operation):
+    try:
+        return operation()
+    except KeyError:
+        raise HTTPException(404, 'Unknown repair job') from None
+    except (WorkerStateConflict, WorkspaceError, WorkerDisabledError, ValueError, OSError):
+        raise HTTPException(409, 'Repair job conflict or validation failure') from None
+
+
+def planned_repair(body):
+    if not re.fullmatch(r'[0-9a-f]{32}', body.run_id) or not 1 <= len(body.issue_id) <= 4096:
+        raise HTTPException(422, 'Invalid run or issue identifier')
+    run = get(body.run_id)
+    if run.get('source') != 'sonarqube' or run.get('phase') != 'complete':
+        raise HTTPException(409, 'Completed SonarQube plan required')
+    matches = [task for task in run.get('tasks', []) if task.get('issue_id') == body.issue_id]
+    if len(matches) != 1:
+        raise HTTPException(404, 'Planned task not found or ambiguous')
+    item = matches[0]
+    name = item.get('file')
+    # A JSON array configured by the server operator, never by the request or plan.
+    try:
+        allowlist = json.loads(os.getenv('NIGHTOPS_REPAIR_ALLOWED_PATHS', '[]'))
+        if not isinstance(allowlist, list) or any(not isinstance(p, str) for p in allowlist):
+            raise ValueError('Invalid allowlist')
+        if not isinstance(name, str) or name not in allowlist:
+            raise ValueError('File not explicitly allowed')
+        if not isinstance(item.get('verification'), list):
+            raise ValueError('Invalid verification criteria')
+        task = RepairTask(item['issue_id'], (name,), item['repair_instructions'], tuple(item['verification']))
+        root = BASE.parent.resolve(strict=True)
+        target = root.joinpath(*name.split('/'))
+        current = root
+        for part in name.split('/'):
+            current = current / part
+            if current.is_symlink():
+                raise ValueError('Symlink not allowed')
+        if not target.is_file() or not target.resolve(strict=True).is_relative_to(root):
+            raise ValueError('File unavailable')
+        return task
+    except (KeyError, TypeError, ValueError, OSError):
+        raise HTTPException(422, 'Task is invalid or outside the server allowlist') from None
+
+
+@app.post('/api/repair-jobs', status_code=201)
+def create_repair_job(body: RepairSubmission):
+    task = planned_repair(body)
+    orchestrator = repair_orchestrator()
+    return repair_public(orchestrator.get(orchestrator.submit(task)))
+
+
+@app.get('/api/repair-jobs')
+def list_repair_jobs():
+    return {'jobs': [repair_public(job) for job in repair_orchestrator().list_jobs()]}
+
+
+@app.get('/api/repair-jobs/{job_id}')
+def get_repair_job(job_id: str):
+    return repair_public(repair_call(lambda: repair_orchestrator().get(job_id)))
+
+
+@app.get('/api/repair-jobs/{job_id}/events')
+def repair_events(job_id: str):
+    return {'events': repair_call(lambda: repair_orchestrator().events(job_id))}
+
+
+@app.post('/api/repair-jobs/{job_id}/cancel')
+def cancel_repair_job(job_id: str):
+    orchestrator = repair_orchestrator()
+    repair_call(lambda: orchestrator.cancel(job_id))
+    return repair_public(orchestrator.get(job_id))
+
+
+@app.post('/api/repair-jobs/{job_id}/retry')
+def retry_repair_job(job_id: str):
+    orchestrator = repair_orchestrator()
+    repair_call(lambda: orchestrator.retry(job_id))
+    return repair_public(orchestrator.get(job_id))
+
+
+@app.post('/api/repair-jobs/{job_id}/approve')
+def approve_repair_job(job_id: str, body: RepairApproval):
+    orchestrator = repair_orchestrator()
+    repair_call(lambda: orchestrator.approve(job_id, body.patch_digest, body.execution_id))
+    return repair_public(orchestrator.get(job_id))
+
+
+@app.post('/api/repair-jobs/{job_id}/reject')
+def reject_repair_job(job_id: str):
+    orchestrator = repair_orchestrator()
+    repair_call(lambda: orchestrator.reject(job_id))
+    return repair_public(orchestrator.get(job_id))
+
+
+@app.get('/api/repair-jobs/{job_id}/patch')
+def repair_patch(job_id: str):
+    patch_bytes = repair_call(lambda: repair_orchestrator().delivery(job_id))
+    return PlainTextResponse(patch_bytes.decode('utf-8'), media_type='text/x-diff')
+
 
 @app.get("/shift")
 async def shift():
