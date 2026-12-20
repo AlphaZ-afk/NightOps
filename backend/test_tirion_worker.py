@@ -18,6 +18,16 @@ class TirionWorkerTests(unittest.TestCase):
             with self.assertRaises(worker.WorkerDisabledError):
                 worker.execute(None)
 
+    def test_structured_task_validation(self):
+        task = worker.RepairTask("issue-1", ("src/main.py",), "Repair the issue", ("Run tests",))
+        self.assertEqual(task.issue_id, "issue-1")
+        for path in ("../secret", "/absolute", ".git/config", "src\\file.py", "src//file.py"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                worker.RepairTask("issue-1", (path,), "Repair", ("Run tests",))
+        for criteria in ((), ("",), (None,)):
+            with self.subTest(criteria=criteria), self.assertRaises(ValueError):
+                worker.RepairTask("issue-1", ("src/main.py",), "Repair", criteria)
+
     def test_timeout_validation(self):
         for timeout in (0, -1, math.inf, math.nan, True, "1", 3601):
             with self.subTest(timeout=timeout), self.assertRaises(ValueError):

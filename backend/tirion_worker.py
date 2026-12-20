@@ -6,6 +6,7 @@ The output validator is usable offline; it does not authenticate worker output.
 import json
 import math
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import Any
 
 MAX_OUTPUT_BYTES = 1_048_576
@@ -18,6 +19,35 @@ class WorkerDisabledError(RuntimeError):
 
 class InvalidWorkerOutput(ValueError):
     """The proposed worker response does not satisfy the offline contract."""
+
+
+@dataclass(frozen=True)
+class RepairTask:
+    """Untrusted planning input, not authorization to execute a repair."""
+
+    issue_id: str
+    permitted_paths: tuple[str, ...]
+    repair_instructions: str
+    verification_criteria: tuple[str, ...]
+
+    def __post_init__(self):
+        for value in (self.issue_id, self.repair_instructions):
+            if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+                raise ValueError("Task text must be non-empty and bounded")
+        if not isinstance(self.permitted_paths, tuple) or not 0 < len(self.permitted_paths) <= 100:
+            raise ValueError("Task must specify permitted paths")
+        for value in self.permitted_paths:
+            if not isinstance(value, str) or not value or len(value) > 1024 or "\\" in value or "\x00" in value:
+                raise ValueError("Invalid permitted path")
+            path = PurePosixPath(value)
+            if path.is_absolute() or str(path) != value or any(
+                part in {"", ".", ".."} or part.startswith(".") or ":" in part for part in path.parts
+            ):
+                raise ValueError("Unsafe permitted path")
+        if (not isinstance(self.verification_criteria, tuple) or not 0 < len(self.verification_criteria) <= 100
+                or any(not isinstance(item, str) or not item.strip() or len(item) > 4096
+                       for item in self.verification_criteria)):
+            raise ValueError("Task must specify bounded verification criteria")
 
 
 @dataclass(frozen=True)
