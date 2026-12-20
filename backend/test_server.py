@@ -263,6 +263,46 @@ def test_sonar_pipeline_persists_tasks_and_gate(monkeypatch):
     assert asyncio.run(s.artifact(uid, "sonar")).status_code == 200
 
 
+@pytest.mark.parametrize("issue,expected", [
+    ({"file": "src/a.py", "line": 3, "type": "CODE_SMELL"}, 0),
+    ({"file": "src/a.py", "line": 3, "type": "BUG"}, 1),
+    ({"file": "../secret", "line": 3, "type": "CODE_SMELL"}, 2),
+    ({"file": ".env", "line": 3, "type": "CODE_SMELL"}, 2),
+    ({"file": "src/a.py", "line": True, "type": "CODE_SMELL"}, 2),
+    ({"file": "src\\\\a.py", "line": 1, "type": "CODE_SMELL"}, 2),
+])
+def test_repair_priority_rejects_unactionable_locations(issue, expected):
+    assert s.repair_priority(issue) == expected
+
+
+def test_morning_reports_use_persisted_evidence():
+    uid = start()["id"]
+    j = s.get(uid)
+    j.update(source="sonarqube", scan={"candidates": [{"key": "issue-1"}]},
+             tasks=[{"issue_id": "issue-1"}], quality_gate={"status": "OK"})
+    s.record(j, "test failure", "error")
+    response = asyncio.run(s.artifact(uid, "report.json"))
+    import json
+    report = json.loads(response.body)
+    assert report["findings"] == [{"key": "issue-1"}]
+    assert report["proposed_fixes"] == [{"issue_id": "issue-1"}]
+    assert report["verification"] is None
+    assert report["failures"][-1]["message"] == "test failure"
+    assert report["pending_approvals"] == []
+    assert "disabled" in report["execution"]
+    markdown = asyncio.run(s.artifact(uid, "report")).body.decode()
+    assert "issue-1" in markdown and "## Costs" in markdown
+    assert "Compiler checks only" not in markdown
+
+
+def test_morning_report_tracks_only_pending_approval():
+    j = s.get(start()["id"])
+    j.update(phase="approval", diff="patch", digest="abc")
+    assert s.morning_report(j)["pending_approvals"] == [{"digest": "abc", "kind": "patch"}]
+    j["phase"] = "approved"
+    assert not s.morning_report(j)["pending_approvals"]
+
+
 def test_invalid_model_identifier_rejected(monkeypatch):
     monkeypatch.setattr(s, "MODEL", "openai:key=secret")
     assert s.provider_health()["status"] == "invalid_model"
