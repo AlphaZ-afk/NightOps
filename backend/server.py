@@ -177,6 +177,18 @@ async def invoke(j):
 class RateLimitError(RuntimeError):
     pass
 
+def repair_priority(issue):
+    """Rank actionable code smells ahead of issues requiring human assessment."""
+    name = issue.get("file")
+    line = issue.get("line")
+    actionable = (isinstance(name, str) and bool(name) and not name.startswith(('/', '\\'))
+                  and '\\' not in name and all(part not in {'', '.', '..'} and not part.startswith('.')
+                                                for part in name.split('/'))
+                  and type(line) is int and line > 0)
+    low_risk = actionable and issue.get("type") == "CODE_SMELL"
+    return 0 if low_risk else 1 if actionable else 2
+
+
 def cycle_end(j, result):
     j["results"].append(dict(at=now(),cycle=j["cycle"],outcome=result,
                              verification=j.get("verification"),review=j.get("review")))
@@ -227,10 +239,12 @@ def transition(j,out):
         j["selected"]=[rows[i] for i in dict.fromkeys(ids)]
         if j.get("source") == "sonarqube":
             selected = {i for i in ids}
-            ordered = [i for i in range(len(rows)) if i in selected] + [i for i in range(len(rows)) if i not in selected]
+            ordered = sorted(range(len(rows)), key=lambda i: (repair_priority(rows[i]), i not in selected, i))
             j["tasks"] = [dict(issue_id=rows[i]["key"], file=rows[i].get("file"),
                 line=rows[i].get("line"), severity=rows[i].get("severity"), rule=rows[i].get("rule"),
                 message=rows[i].get("message"), priority=rank + 1,
+                risk="low_candidate" if repair_priority(rows[i]) == 0 else "requires_assessment",
+                status="execution_disabled",
                 verification=["Confirm issue " + rows[i]["key"] + " is resolved in a fresh SonarQube analysis",
                               "Run relevant project tests and verify the quality gate"])
                 for rank, i in enumerate(ordered)]
@@ -370,6 +384,22 @@ async def health():
 async def listing():
     return dict(root=ROOT.name,model=MODEL,runs=[public(j) for j in jobs()[:30]])
 
+def morning_report(j):
+    """Describe persisted evidence only; planning is not a verified repair."""
+    return {
+        "run_id": j["id"], "phase": j["phase"], "source": j.get("source", "compiler"),
+        "findings": j.get("scan", {}).get("candidates", []),
+        "proposed_fixes": j.get("tasks", []),
+        "verification": j.get("verification"), "quality_gate": j.get("quality_gate"),
+        "failures": [e for e in j.get("events", []) if e.get("type") == "error"],
+        "costs": {"reserved_usd": j.get("cost_reserved_usd", 0), "usage": j.get("usage", {})},
+        "pending_approvals": ([{"digest": j.get("digest"), "kind": "patch"}]
+                              if j["phase"] == "approval" and j.get("diff") else []),
+        "events": j.get("events", []),
+        "execution": "Live repository repair disabled: sandbox isolation and Tirion CLI capabilities have not been verified.",
+    }
+
+
 def public(j):
     result = {k:v for k,v in j.items() if k not in {"root","scan","selected","last","analysis","plan","review","results"}}
     result["results"] = [{k:entry[k] for k in ("at", "cycle") if k in entry} for entry in j.get("results", [])]
@@ -453,9 +483,18 @@ async def artifact(uid:str,artifact:str):
         return PlainTextResponse(j["diff"])
     if artifact=="log":
         return PlainTextResponse("".join(json.dumps(e)+"\n" for e in j["events"]))
+    if artifact == "report.json":
+        return JSONResponse(morning_report(j))
     if artifact=="report":
-        return PlainTextResponse("# NightOps morning report\n\n"+j["model"]+" · "+j["phase"]+"\n\n"+
-            "\n".join(e["at"]+" "+e["message"] for e in j["events"])+"\n\nNo repository files were modified. Compiler checks only.\n")
+        report = morning_report(j)
+        # JSON fenced blocks preserve actual structured evidence rather than inferred results.
+        sections = ["# NightOps morning report", "Run: " + j["id"], "Phase: " + j["phase"], report["execution"]]
+        for title, key in (("Findings", "findings"), ("Proposed fixes", "proposed_fixes"),
+                           ("Verification", "verification"), ("Quality gate", "quality_gate"),
+                           ("Failures", "failures"), ("Costs", "costs"),
+                           ("Pending approvals", "pending_approvals"), ("Events", "events")):
+            sections.append("## " + title + "\n\n```json\n" + json.dumps(report[key], indent=2, ensure_ascii=True).replace("`", "\\u0060") + "\n```")
+        return PlainTextResponse("\n\n".join(sections) + "\n")
     raise HTTPException(404)
 
 @app.get("/shift")
