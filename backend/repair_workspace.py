@@ -188,6 +188,68 @@ class RepairWorkspace:
         obj._save("recovered")
         return obj
 
+    def proposal_source(self, name: str) -> tuple[str, str]:
+        """Read an exact authorized tracked file from the registered worktree."""
+        self._assert_workspace()
+        name = _relative_path(name)
+        if name not in self.allowed_paths:
+            raise WorkspaceError('Proposal target is not explicitly authorized')
+        relative = PurePosixPath(name)
+        if (relative.suffix.lower() not in SOURCE_SUFFIXES
+                or any(part.lower() in FORBIDDEN_NAMES for part in relative.parts)
+                or any(word in relative.name.lower() for word in ('secret', 'credential', 'password', '.config.'))):
+            raise WorkspaceError('Proposal target is forbidden')
+        target = self.path
+        for part in relative.parts:
+            target = target / part
+            if target.is_symlink():
+                raise WorkspaceError('Symlinks are not permitted')
+        if not target.is_file() or not target.resolve(strict=True).is_relative_to(self.path):
+            raise WorkspaceError('Proposal target unavailable')
+        tracked = _git(self.path, 'ls-tree', '-z', self.base_commit, '--', name)
+        if not (tracked.startswith(b'100644 blob ') or tracked.startswith(b'100755 blob ')):
+            raise WorkspaceError('Proposal target is not a tracked regular file')
+        content = target.read_bytes()
+        if len(content) > min(self.max_patch_bytes, 32768) or b'\0' in content or SECRET_PATTERN.search(content):
+            raise WorkspaceError('Proposal source is unsafe or too large')
+        try:
+            text = content.decode('utf-8')
+        except UnicodeDecodeError:
+            raise WorkspaceError('Proposal source must be UTF-8') from None
+        return text, hashlib.sha256(content).hexdigest()
+
+    def apply_proposal(self, name: str, original: str, replacement: str, source_digest: str) -> str:
+        """Apply one validated exact replacement without writing the original checkout."""
+        if (not isinstance(original, str) or not original or not isinstance(replacement, str)
+                or not isinstance(source_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', source_digest)
+                or original == replacement):
+            raise WorkspaceError('Invalid proposal')
+        text, digest = self.proposal_source(name)
+        if digest != source_digest or text.count(original) != 1:
+            raise WorkspaceError('Stale or ambiguous proposal')
+        updated = text.replace(original, replacement, 1).encode('utf-8')
+        if (len(updated) > self.max_patch_bytes or len(original.encode('utf-8')) + len(replacement.encode('utf-8')) > self.max_patch_bytes
+                or b'\0' in updated or SECRET_PATTERN.search(updated)):
+            raise WorkspaceError('Replacement is unsafe or too large')
+        target = self.path.joinpath(*PurePosixPath(name).parts)
+        mode = target.stat().st_mode
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.nightops-', delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(updated)
+            os.chmod(temporary, mode & 0o777)
+            # Revalidate after writing the temporary file, before replacing the target.
+            _, current_digest = self.proposal_source(name)
+            if current_digest != source_digest:
+                raise WorkspaceError('Proposal source changed')
+            os.replace(temporary, target)
+            temporary = None
+            return self.validate_patch(self.generate_patch())
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def inspect_changes(self) -> list[str]:
         self._assert_workspace()
         # Include ignored files: an untracked file must never disappear from review.
