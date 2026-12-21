@@ -54,7 +54,8 @@ def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
     run_id = 'a' * 32
     task = {'issue_id': 'issue-1', 'file': 'src/a.py', 'repair_instructions': 'Fix', 'verification': ['Run tests']}
     original_get = s.get
-    monkeypatch.setattr(s, 'get', lambda uid: {'source': 'sonarqube', 'phase': 'complete', 'tasks': [task]}
+    monkeypatch.setattr(s, 'get', lambda uid: {'source': 'sonarqube', 'phase': 'complete', 'tasks': [task],
+                        'scan': {'candidates': [{'key': 'issue-1', 'file': 'src/a.py'}]}}
                         if uid == run_id else original_get(uid))
     # Endpoint lifecycle is exercised with a legacy, non-Sonar verifier double.
     def legacy_plan(body):

@@ -22,7 +22,8 @@ Docker verification is opt-in: set `NIGHTOPS_DOCKER_VERIFICATION=1` and
 `NIGHTOPS_DOCKER_SNAPSHOT_FILES` to a JSON array of explicitly selected,
 tracked repository-relative snapshot files, including the repair target and its
 tests. The default verifier remains disabled. This configuration does not enable
-the coding executor, create a dispatch endpoint, or provide a reviewer.
+the coding executor or create a dispatch endpoint. The Omega reviewer is separately
+opt-in as described below.
 A fresh SonarQube reanalysis and independent review remain separate required
 checks; neither is supplied by Docker tests. Until both are available and bound
 to the execution and patch, approval and delivery remain blocked.
@@ -63,18 +64,70 @@ An operator-integrated trusted verifier may resume a waiting job via the Python
 revalidates the workspace and patch, atomically claims the job, and asks the
 injected verifier only for missing external evidence. It does not rerun the
 executor or completed Docker checks. The Docker verifier accepts independently
-injected reviewer and reanalyzer callbacks; the default server provides neither
+injected reviewer and reanalyzer callbacks; the default server provides neither unless the reviewer is explicitly enabled
 and exposes no resume endpoint. Unavailable evidence stays pending. Completed
 external evidence cannot be replaced on resume, and stale or invalid evidence
 cannot authorize approval. Only explicit failed repair tests can trigger bounded
 coding corrections; unavailable checks and infrastructure failures cannot.
-The Docker verifier is disabled by default and the reviewer remains unavailable.
+The Docker verifier and Omega reviewer are disabled by default.
 No server endpoint dispatches verification or coding work. `active` is a durable integer flag,
 not a live process health check. Workspace filesystem paths are not returned.
 
 Each event has `sequence`, `job_id`, `at`, `event` and structured `details`.
 Missing jobs return 404, invalid input returns 422, and invalid state, stale
 approval or failed revalidation returns 409, with `{ "detail": "..." }`.
+
+## Opt-in Omega reviewer
+
+Set `NIGHTOPS_OMEGA_REVIEWER=1`, `NIGHTOPS_DOCKER_VERIFICATION=1`,
+`NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED=1`, and `GROQ_API_KEY` to enable the
+reviewer for an explicitly configured Docker verifier. The default model is
+`groq:openai/gpt-oss-20b`; `NIGHTOPS_REVIEW_MODEL` permits only `groq:` model
+identifiers. There is no fallback to another provider. This does not enable
+coding execution, SonarQube reanalysis, or a server dispatch/resume endpoint.
+The verifier sends the normalized issue, full diff, instructions, changed paths,
+and selected structured Docker evidence to Groq. Input is bounded, secret-like
+content and configured credentials are rejected, tools are disabled, and inputs
+are described as untrusted; these precautions cannot guarantee detection of every
+possible secret or prevent every prompt-injection attempt. Review the data before
+opting in. Full diffs exceeding the limit are rejected rather than truncated.
+
+Proxy inheritance is disabled by default. Set `NIGHTOPS_REVIEW_INHERIT_PROXY=1`
+to pass only the operator-trusted `HTTPS_PROXY`, `NODE_USE_ENV_PROXY`, and
+`NO_PROXY` environment settings to the reviewer subprocess. Other proxy and Node
+configuration variables remain excluded. Configure `NODE_USE_ENV_PROXY` as
+needed for the installed Node version. A proxy can observe or alter traffic
+according to its configuration, so enable this only for a trusted proxy; do not
+put proxy credentials in logs or repository files.
+
+`NIGHTOPS_REVIEW_MAX_REQUESTS` (default 10 per UTC day),
+`NIGHTOPS_REVIEW_DAILY_TOKENS` (40000), `NIGHTOPS_REVIEW_CALL_TOKENS` (4096),
+and `NIGHTOPS_REVIEW_TIMEOUT_SECONDS` (90) bound calls. Daily reservations are
+persisted and never refunded, including on rate limits, failures and timeouts;
+reported token usage and unknown usage are recorded separately. Token limits are
+estimates, not billing controls. Free-tier confirmation is an operator assertion:
+this software cannot verify Groq pricing, remaining free quota, or prevent a
+provider from charging. Do not enable or run the smoke test unless the account
+has an independently enforced zero-cost limit. Provider unavailability leaves
+review pending; a HOLD blocks approval. Tests, fresh SonarQube reanalysis, and
+human approval remain mandatory independently of AI review.
+
+The synthetic standalone smoke test is an actual provider call, not an offline
+test. With dependencies already installed and free-tier billing protections
+verified, run from the repository root in PowerShell:
+
+```powershell
+$env:GROQ_API_KEY = '<your Groq API key>'
+$env:NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED = '1'
+$env:NIGHTOPS_REVIEW_SMOKE = '1'
+$env:NIGHTOPS_REVIEW_MODEL = 'groq:openai/gpt-oss-20b'
+python backend/reviewer_smoke.py
+Remove-Item Env:NIGHTOPS_REVIEW_SMOKE
+```
+
+The smoke test uses a temporary local budget database and a synthetic patch;
+each invocation creates a fresh budget, so its limit is not shared with the
+server. It prints only status, verdict, and token usage, not the review or input.
 
 ## Recovery and isolation
 

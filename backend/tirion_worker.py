@@ -31,6 +31,7 @@ class RepairTask:
     verification_criteria: tuple[str, ...]
     executable_checks: tuple[str, ...] = ()
     require_sonar_reanalysis: bool = False
+    sonar_issue_json: str = ''
 
     def __post_init__(self):
         for value in (self.issue_id, self.repair_instructions):
@@ -55,6 +56,15 @@ class RepairTask:
                 or len(self.executable_checks) > 1
                 or type(self.require_sonar_reanalysis) is not bool):
             raise ValueError("Invalid executable checks or reanalysis requirement")
+        if not isinstance(self.sonar_issue_json, str) or len(self.sonar_issue_json.encode('utf-8')) > 8192:
+            raise ValueError("Invalid Sonar issue data")
+        if self.sonar_issue_json:
+            try:
+                issue = json.loads(self.sonar_issue_json)
+                if not isinstance(issue, dict) or issue.get('key') != self.issue_id:
+                    raise ValueError()
+            except (ValueError, RecursionError):
+                raise ValueError("Invalid Sonar issue data") from None
 
 
 @dataclass(frozen=True)
