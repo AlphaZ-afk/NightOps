@@ -198,6 +198,22 @@ class DockerRunnerTests(unittest.TestCase):
         self.assertEqual(failed['status'], 'failed')
         self.assertNotIn('private path', str(failed))
 
+    def test_image_identity_is_validated_and_pinned(self):
+        image = 'sha256:' + 'a' * 64
+        def docker(args, **kwargs):
+            if args[:3] == ['docker', 'image', 'inspect']:
+                return subprocess.CompletedProcess(args, 0, (image + '\n').encode())
+            return self.git_and_docker(args, **kwargs)
+        test_runner = runner.DockerTestRunner()
+        with mock.patch.object(runner.subprocess, 'run', side_effect=docker), \
+             mock.patch.object(runner.subprocess, 'Popen', return_value=FakeProcess()) as popen:
+            self.assertEqual(test_runner.image_identity(), image)
+            value = test_runner.run('backend_pytest', self.root, [self.file], image_id=image)
+        self.assertEqual(value['image_id'], image)
+        self.assertIn(image, popen.call_args.args[0])
+        with self.assertRaises(ValueError):
+            test_runner.run('backend_pytest', self.root, [self.file], image_id='mutable-tag')
+
     def test_unknown_command_and_invalid_timeout_never_launch(self):
         test_runner = runner.DockerTestRunner()
         with mock.patch.object(runner.subprocess, 'Popen') as popen:

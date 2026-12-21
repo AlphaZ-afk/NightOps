@@ -18,20 +18,22 @@ from typing import Protocol
 try:
     from .tirion_worker import RepairTask, WorkerDisabledError
     from .repair_workspace import RepairWorkspace
-    from .patch_verifier import DisabledVerifier, is_approved
+    from .patch_verifier import DisabledVerifier, baseline_satisfied, checks, is_approved
 except ImportError:
     from tirion_worker import RepairTask, WorkerDisabledError
     from repair_workspace import RepairWorkspace
-    from patch_verifier import DisabledVerifier, is_approved
+    from patch_verifier import DisabledVerifier, baseline_satisfied, checks, is_approved
 
 
-STATES = frozenset({"queued", "preparing", "running", "verifying", "awaiting_approval",
+STATES = frozenset({"queued", "preparing", "running", "verifying", "awaiting_review", "awaiting_reanalysis", "awaiting_approval",
                     "completed", "failed", "cancelled", "interrupted"})
 TRANSITIONS = {
     "queued": {"preparing", "cancelled"},
     "preparing": {"running", "failed", "cancelled", "interrupted"},
     "running": {"verifying", "failed", "cancelled", "interrupted"},
-    "verifying": {"awaiting_approval", "failed", "cancelled", "interrupted"},
+    "verifying": {"awaiting_review", "awaiting_reanalysis", "awaiting_approval", "failed", "cancelled", "interrupted"},
+    "awaiting_review": {"verifying", "cancelled"},
+    "awaiting_reanalysis": {"verifying", "cancelled"},
     "awaiting_approval": {"completed", "failed", "cancelled"},
     "interrupted": {"queued", "cancelled"},
     "failed": {"queued"},
@@ -69,6 +71,58 @@ def build_tirion_command(prompt: str, *, executable: str = "tirion") -> list[str
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _task(data):
+    return RepairTask(data['issue_id'], tuple(data['permitted_paths']), data['repair_instructions'],
+                      tuple(data['verification_criteria']), tuple(data.get('executable_checks', ())),
+                      data.get('require_sonar_reanalysis', False))
+
+
+def _outcome(value, task, base, execution_id, digest):
+    """Classify only bound, valid test evidence as pending; never infer approval."""
+    if is_approved(value, task, base, execution_id, digest):
+        return 'awaiting_approval'
+    if not isinstance(value, dict):
+        return 'failed'
+    pending = (None, 'not_executed', 'pending')
+    review = value.get('review')
+    sonar = value.get('sonar_reanalysis')
+    review_pending = review is None or isinstance(review, dict) and review.get('status') in pending
+    sonar_pending = task.require_sonar_reanalysis and (sonar is None or isinstance(sonar, dict) and sonar.get('status') in pending)
+    candidate = dict(value)
+    if review_pending:
+        candidate['review'] = {'status': 'passed', 'base_commit': base,
+                               'execution_id': execution_id, 'patch_digest': digest}
+    if sonar_pending:
+        candidate['sonar_reanalysis'] = {'status': 'passed', 'issue_id': task.issue_id,
+            'base_commit': base, 'execution_id': execution_id, 'patch_digest': digest}
+    if (review_pending or sonar_pending) and is_approved(candidate, task, base, execution_id, digest):
+        return 'awaiting_review' if review_pending else 'awaiting_reanalysis'
+    # Only an explicitly failed repair test is actionable, not missing evidence,
+    # timeouts, reviewer decisions, stale bindings, or infrastructure failures.
+    rows = value.get('results')
+    baseline = value.get('baseline')
+    if (value.get('status') == 'failed' and value.get('base_commit') == base
+            and value.get('execution_id') == execution_id and value.get('patch_digest') == digest
+            and value.get('criteria') == list(checks(task))
+            and baseline_satisfied(baseline, task, base, execution_id)
+            and isinstance(rows, list) and len(rows) == len(checks(task)) and rows
+            and all(isinstance(row, dict) and row.get('criterion') == criterion
+                    and row.get('status') in ('passed', 'failed')
+                    for row, criterion in zip(rows, checks(task)))
+            and any(row['status'] == 'failed' for row in rows)):
+        if value.get('provider') != 'docker' or all(
+                row.get('status') != 'failed' or (type(row.get('exit_code')) is int
+                and row['exit_code'] != 0 and row.get('timed_out') is False
+                and row.get('cancelled') is False and row.get('cleanup_ok') is True
+                and row.get('command_id') == 'backend_pytest'
+                and row.get('image_id') == baseline.get('image_id')
+                and isinstance(row.get('snapshot_digest'), str)
+                and len(row['snapshot_digest']) == 64)
+                for row in rows):
+            return 'correctable'
+    return 'failed'
 
 
 class WorkerOrchestrator:
@@ -191,20 +245,93 @@ class WorkerOrchestrator:
         job = self.get(job_id)
         self._transition(job_id, job["state"], "cancelled")
         if job['active'] and job['execution_id']:
-            self.executor.cancel(job['execution_id'])
+            try:
+                self.executor.cancel(job['execution_id'])
+            finally:
+                cancel_verification = getattr(self.verifier, 'cancel', None)
+                if cancel_verification is not None:
+                    cancel_verification(job['execution_id'])
 
     def retry(self, job_id: str):
         state = self.get(job_id)["state"]
         self._transition(job_id, state, "queued")
+
+    def resume_verification(self, job_id: str):
+        """Resume only external checks using a trusted injected verifier, never the executor."""
+        with self._connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            job = db.execute('SELECT * FROM worker_jobs WHERE id=?', (job_id,)).fetchone()
+            if job is None:
+                raise KeyError(job_id)
+            if job['state'] not in ('awaiting_review', 'awaiting_reanalysis') or job['active']:
+                raise StateConflict('Verification is not resumable')
+            if self.workspace_recover is None or not callable(getattr(self.verifier, 'resume', None)):
+                raise StateConflict('Verification resumption unavailable')
+            execution_id, old_state = job['execution_id'], job['state']
+            db.execute("UPDATE worker_jobs SET state='verifying', active=1, updated_at=? WHERE id=?",
+                       (_now(), job_id))
+            self._event(db, job_id, 'transition', {'from': old_state, 'to': 'verifying',
+                                                   'execution_id': execution_id, 'attempt': job['attempts']})
+            db.commit()
+        try:
+            task = _task(json.loads(job['task']))
+            previous = json.loads(job['verification_evidence'])
+            base, digest = job['base_commit'], job['patch_digest']
+            if _outcome(previous, task, base, execution_id, digest) != old_state:
+                raise StateConflict('Pending evidence is invalid')
+            workspace = self.workspace_recover(job['workspace_directory'])
+            if workspace.base_commit != base:
+                raise StateConflict('Workspace base changed')
+            patch = workspace.generate_patch()
+            workspace.validate_patch(patch)
+            if hashlib.sha256(patch).hexdigest() != digest:
+                raise StateConflict('Verified patch changed')
+            updates = self.verifier.resume(task, workspace, execution_id, patch,
+                                           json.loads(json.dumps(previous)))
+            if not isinstance(updates, dict) or set(updates) - {'review', 'sonar_reanalysis'}:
+                raise ValueError('Invalid external verification update')
+            result = dict(previous)
+            for key, update in updates.items():
+                old = previous.get(key)
+                if isinstance(old, dict) and old.get('status') not in (None, 'pending', 'not_executed'):
+                    raise ValueError('Completed evidence cannot be replaced')
+                result[key] = update
+            workspace.validate_patch(patch)
+            if workspace.base_commit != base or hashlib.sha256(workspace.generate_patch()).hexdigest() != digest:
+                raise StateConflict('Verified patch changed during verification')
+            serialized = json.dumps(result, sort_keys=True)
+            if len(serialized.encode('utf-8')) > 65536:
+                raise ValueError('Verification evidence exceeds limit')
+            outcome = _outcome(result, task, base, execution_id, digest)
+            if outcome == 'correctable':
+                outcome = 'failed'
+            with self._connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                changed = db.execute("UPDATE worker_jobs SET verification_evidence=?, state=?, updated_at=? "
+                    "WHERE id=? AND state='verifying' AND execution_id=? AND active=1 AND patch_digest=?",
+                    (serialized, outcome, _now(), job_id, execution_id, digest)).rowcount
+                if changed != 1:
+                    raise StateConflict('Verification checkpoint changed')
+                self._event(db, job_id, 'verification_resumed', {'execution_id': execution_id, 'evidence': result})
+                self._event(db, job_id, 'transition', {'from': 'verifying', 'to': outcome,
+                                                       'execution_id': execution_id, 'attempt': job['attempts']})
+                db.commit()
+        except Exception:
+            try:
+                self._transition(job_id, 'verifying', 'failed', execution_id=execution_id)
+            except StateConflict:
+                pass
+            raise
+        finally:
+            with self._connect() as db:
+                db.execute('UPDATE worker_jobs SET active=0 WHERE id=? AND execution_id=?', (job_id, execution_id))
 
     def _verified_patch(self, job, digest, execution_id):
         if (job['execution_id'] != execution_id or job['patch_digest'] != digest or
                 not digest or not job['base_commit'] or not job['verification_evidence']):
             raise StateConflict('Approval does not match verified execution and patch')
         try:
-            data = json.loads(job['task'])
-            task = RepairTask(data['issue_id'], tuple(data['permitted_paths']),
-                              data['repair_instructions'], tuple(data['verification_criteria']))
+            task = _task(json.loads(job['task']))
             evidence = json.loads(job['verification_evidence'])
         except (ValueError, TypeError, KeyError):
             raise StateConflict('Invalid verification evidence')
@@ -259,9 +386,7 @@ class WorkerOrchestrator:
         state = "preparing"
         try:
             job = self.get(job_id)
-            data = json.loads(job["task"])
-            task = RepairTask(data["issue_id"], tuple(data["permitted_paths"]),
-                              data["repair_instructions"], tuple(data["verification_criteria"]))
+            task = _task(json.loads(job['task']))
             workspace = self.workspace_factory(task)
             workspace.create_workspace()
             base = workspace.base_commit
@@ -270,8 +395,19 @@ class WorkerOrchestrator:
             baseline = self.verifier.baseline(task, workspace, execution_id)
             with self._connect() as db:
                 db.execute('BEGIN IMMEDIATE')
+                checkpoint = json.dumps({'status': 'not_executed', 'baseline': baseline}, sort_keys=True)
+                if len(checkpoint.encode('utf-8')) > 65536:
+                    checkpoint = json.dumps({'status': 'failed', 'reason': 'baseline evidence exceeds limit'})
+                    baseline = None
+                changed = db.execute("UPDATE worker_jobs SET base_commit=?, workspace_directory=?, verification_evidence=? WHERE id=? AND state='preparing' AND execution_id=?",
+                                     (base, str(workspace.directory), checkpoint, job_id, execution_id)).rowcount
+                if changed != 1:
+                    raise StateConflict('Baseline checkpoint changed')
                 self._event(db, job_id, 'verification_baseline', {'execution_id': execution_id, 'base_commit': base, 'evidence': baseline})
                 db.commit()
+            if not baseline_satisfied(baseline, task, base, execution_id):
+                self._transition(job_id, state, 'failed', execution_id=execution_id)
+                return
             self._transition(job_id, state, "running", execution_id=execution_id,
                              workspace_directory=str(workspace.directory))
             state = "running"
@@ -304,17 +440,14 @@ class WorkerOrchestrator:
                         raise StateConflict('Verification checkpoint changed')
                     self._event(db, job_id, 'verification_checkpoint', {'attempt': previous_checks + correction + 1, 'execution_id': execution_id, 'evidence': result})
                     db.commit()
-                if is_approved(result, task, base, execution_id, digest):
-                    self._transition(job_id, state, "awaiting_approval", execution_id=execution_id)
-                    break
-                # Missing or unexecuted verification cannot provide actionable feedback.
-                if not isinstance(result, dict) or not isinstance(result.get('review'), dict) or result['review'].get('status') == 'not_executed':
-                    self._transition(job_id, state, 'failed', execution_id=execution_id)
+                outcome = _outcome(result, task, base, execution_id, digest)
+                if outcome != 'correctable':
+                    self._transition(job_id, state, outcome, execution_id=execution_id)
                     break
                 feedback = serialized[:3000]
                 correction_task = RepairTask(task.issue_id, task.permitted_paths,
                     (task.repair_instructions[:900] + '\nVerification failure evidence: ' + feedback)[:4096],
-                    task.verification_criteria)
+                    task.verification_criteria, task.executable_checks, task.require_sonar_reanalysis)
             else:
                 self._transition(job_id, state, 'failed', execution_id=execution_id)
         except StateConflict:

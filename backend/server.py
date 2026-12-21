@@ -12,6 +12,7 @@ from sonar_client import SonarClient
 from worker_orchestrator import WorkerOrchestrator, StateConflict as WorkerStateConflict
 from tirion_worker import RepairTask, WorkerDisabledError
 from repair_workspace import RepairWorkspace, WorkspaceError
+from patch_verifier import DockerPatchVerifier
 
 BASE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("NIGHTOPS_ROOT", BASE.parent / "app")).resolve(strict=True)
@@ -391,13 +392,19 @@ async def listing():
 
 def morning_report(j):
     """Describe persisted evidence only; planning is not a verified repair."""
+    repair_jobs = [repair_public(job) for job in repair_orchestrator().list_jobs()
+                   if job.get('run_id') == j['id']]
     return {
         "run_id": j["id"], "phase": j["phase"], "source": j.get("source", "compiler"),
         "findings": j.get("scan", {}).get("candidates", []),
         "proposed_fixes": j.get("tasks", []),
         "verification": j.get("verification"), "quality_gate": j.get("quality_gate"),
-        "repair_verification": [repair_public(job) for job in repair_orchestrator().list_jobs()
-                                if job.get('run_id') == j['id']],
+        "repair_verification": repair_jobs,
+        "pending_repair_checks": [{'job_id': job['id'], 'state': job['state']}
+                                  for job in repair_jobs
+                                  if job.get('state') in ('awaiting_review', 'awaiting_reanalysis')],
+        "repair_failures": [{'job_id': job['id'], 'state': job['state']}
+                            for job in repair_jobs if job.get('state') == 'failed'],
         "failures": [e for e in j.get("events", []) if e.get("type") == "error"],
         "costs": {"reserved_usd": j.get("cost_reserved_usd", 0), "usage": j.get("usage", {})},
         "pending_approvals": ([{"digest": j.get("digest"), "kind": "patch"}]
@@ -498,6 +505,7 @@ async def artifact(uid:str,artifact:str):
         sections = ["# NightOps morning report", "Run: " + j["id"], "Phase: " + j["phase"], report["execution"]]
         for title, key in (("Findings", "findings"), ("Proposed fixes", "proposed_fixes"),
                            ("Verification", "verification"), ("Repair verification", "repair_verification"), ("Quality gate", "quality_gate"),
+                           ("Pending repair checks", "pending_repair_checks"), ("Repair failures", "repair_failures"),
                            ("Failures", "failures"), ("Costs", "costs"),
                            ("Pending approvals", "pending_approvals"), ("Events", "events")):
             sections.append("## " + title + "\n\n```json\n" + json.dumps(report[key], indent=2, ensure_ascii=True).replace("`", "\\u0060") + "\n```")
@@ -509,7 +517,11 @@ async def artifact(uid:str,artifact:str):
 def repair_orchestrator():
     def unavailable_workspace(task):
         raise WorkerDisabledError('Repair execution is disabled')
-    return WorkerOrchestrator(STORE / 'repair_jobs.db', unavailable_workspace,
+    verifier = None
+    if os.getenv('NIGHTOPS_DOCKER_VERIFICATION') == '1':
+        files = json.loads(os.getenv('NIGHTOPS_DOCKER_SNAPSHOT_FILES', '[]'))
+        verifier = DockerPatchVerifier(files)
+    return WorkerOrchestrator(STORE / 'repair_jobs.db', unavailable_workspace, verifier=verifier,
                               workspace_recover=lambda directory: RepairWorkspace.recover(directory, BASE.parent))
 
 
@@ -567,7 +579,14 @@ def planned_repair(body):
             raise ValueError('File not explicitly allowed')
         if not isinstance(item.get('verification'), list):
             raise ValueError('Invalid verification criteria')
-        task = RepairTask(item['issue_id'], (name,), item['repair_instructions'], tuple(item['verification']))
+        # This policy is based solely on the server-validated path, never issue text.
+        filename = name.rsplit('/', 1)[-1]
+        if (not name.startswith('backend/') or not name.endswith('.py')
+                or filename.startswith('test_') or filename.endswith('_test.py')
+                or filename == 'conftest.py' or 'tests' in name.split('/')):
+            raise ValueError('Unsupported repair type')
+        task = RepairTask(item['issue_id'], (name,), item['repair_instructions'],
+                          tuple(item['verification']), ('backend_pytest',), True)
         root = BASE.parent.resolve(strict=True)
         target = root.joinpath(*name.split('/'))
         current = root

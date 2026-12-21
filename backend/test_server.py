@@ -56,6 +56,12 @@ def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
     original_get = s.get
     monkeypatch.setattr(s, 'get', lambda uid: {'source': 'sonarqube', 'phase': 'complete', 'tasks': [task]}
                         if uid == run_id else original_get(uid))
+    # Endpoint lifecycle is exercised with a legacy, non-Sonar verifier double.
+    def legacy_plan(body):
+        if os.getenv('NIGHTOPS_REPAIR_ALLOWED_PATHS') == '[]':
+            raise s.HTTPException(422)
+        return s.RepairTask('issue-1', ('src/a.py',), 'Fix', ('Run tests',))
+    monkeypatch.setattr(s, 'planned_repair', legacy_plan)
     headers = {'origin': 'http://testserver'}
     with TestClient(s.app) as client:
         create = lambda: client.post('/api/repair-jobs', headers=headers,
@@ -286,6 +292,85 @@ def test_public_output_does_not_expose_agent_internals():
     assert "private" not in str(s.public(j))
 
 
+def test_sonar_plan_to_docker_verification_keeps_review_and_reanalysis_pending(tmp_path, monkeypatch):
+    import json
+    from test_patch_verifier import RunnerDouble, result
+    from worker_orchestrator import WorkerOrchestrator, StateConflict
+    from patch_verifier import DockerPatchVerifier
+
+    backend = tmp_path / 'backend'
+    backend.mkdir()
+    (backend / 'core.py').write_text('value = 1')
+    monkeypatch.setattr(s, 'BASE', backend)
+    monkeypatch.setenv('NIGHTOPS_REPAIR_ALLOWED_PATHS', '["backend/core.py", "app/page.tsx"]')
+    finding = {'key': 'issue', 'file': 'backend/core.py', 'line': 1,
+               'type': 'CODE_SMELL', 'message': 'python -m dangerous', 'rule': 'py:1'}
+    plan = {'phase': 'triage', 'source': 'sonarqube', 'scan': {'candidates': [finding]}}
+    s.transition(plan, {'result': {'indices': [0]}})
+    run_id = 'a' * 32
+    monkeypatch.setattr(s, 'get', lambda uid: plan)
+    task = s.planned_repair(s.RepairSubmission(run_id=run_id, issue_id='issue'))
+    assert task.executable_checks == ('backend_pytest',)
+    assert task.verification_criteria == tuple(plan['tasks'][0]['verification'])
+    assert task.require_sonar_reanalysis
+
+    class Workspace:
+        base_commit = 'b' * 40
+        path = tmp_path / 'worktree'
+        directory = tmp_path / 'workspace'
+        changed = False
+        patch = b'proposed patch'
+        def create_workspace(self):
+            return self.path
+        def inspect_changes(self):
+            return ['backend/core.py'] if self.changed else []
+        def generate_patch(self):
+            return self.patch
+        def validate_patch(self, patch):
+            assert patch == self.patch
+
+    class Executor:
+        def execute(self, task, workspace, execution_id):
+            workspace.changed = True
+        def cancel(self, execution_id):
+            pass
+
+    workspace = Workspace()
+    runner = RunnerDouble([result('1'), result('2')])
+    verifier = DockerPatchVerifier(['backend/core.py', 'backend/test_core.py'], runner=runner)
+    orchestrator = WorkerOrchestrator(tmp_path / 'repair.sqlite', lambda task: workspace,
+                                      Executor(), verifier=verifier)
+    job_id = orchestrator.submit(task, run_id=run_id)
+    orchestrator.dispatch(job_id)
+    job = orchestrator.get(job_id)
+    evidence = json.loads(job['verification_evidence'])
+    assert job['state'] == 'awaiting_review'
+    assert evidence['baseline']['status'] == 'passed'
+    assert evidence['results'][0]['status'] == 'passed'
+    assert evidence['review']['status'] == 'not_executed'
+    assert evidence['sonar_reanalysis']['status'] == 'not_executed'
+    assert [call[0] for call in runner.calls] == ['backend_pytest', 'backend_pytest']
+    with pytest.raises(StateConflict):
+        orchestrator.approve(job_id, job['patch_digest'], job['execution_id'])
+
+    plan['tasks'][0]['file'] = 'app/page.tsx'
+    with pytest.raises(s.HTTPException) as error:
+        s.planned_repair(s.RepairSubmission(run_id=run_id, issue_id='issue'))
+    assert error.value.status_code == 422
+
+
+def test_docker_verifier_requires_explicit_configuration(monkeypatch):
+    from patch_verifier import DisabledVerifier, DockerPatchVerifier
+    monkeypatch.delenv('NIGHTOPS_DOCKER_VERIFICATION', raising=False)
+    assert isinstance(s.repair_orchestrator().verifier, DisabledVerifier)
+    monkeypatch.setenv('NIGHTOPS_DOCKER_VERIFICATION', '1')
+    monkeypatch.setenv('NIGHTOPS_DOCKER_SNAPSHOT_FILES', '["backend/server.py"]')
+    orchestrator = s.repair_orchestrator()
+    assert isinstance(orchestrator.verifier, DockerPatchVerifier)
+    from worker_orchestrator import DisabledExecutor
+    assert isinstance(orchestrator.executor, DisabledExecutor)
+
+
 def test_sonar_scan_uses_mocked_cloud_and_sorts(monkeypatch):
     import httpx
     from sonar_client import SonarClient
@@ -362,6 +447,40 @@ def test_morning_reports_use_persisted_evidence():
     markdown = asyncio.run(s.artifact(uid, "report")).body.decode()
     assert "issue-1" in markdown and "## Costs" in markdown
     assert "Compiler checks only" not in markdown
+
+
+def test_repair_api_and_report_include_persisted_verification(monkeypatch):
+    import json
+    uid = start()['id']
+    evidence = {'status': 'failed', 'baseline': {'status': 'passed', 'snapshot_digest': '1' * 64},
+                'results': [{'status': 'failed', 'exit_code': 1}]}
+    job = {'id': 'repair', 'run_id': uid, 'task': json.dumps({'issue_id': 'issue'}),
+           'verification_evidence': json.dumps(evidence), 'workspace_directory': 'private'}
+    class StoredJobs:
+        def list_jobs(self):
+            return [job]
+        def get(self, job_id):
+            return job
+    monkeypatch.setattr(s, 'repair_orchestrator', lambda: StoredJobs())
+    public = s.get_repair_job('repair')
+    assert public['verification_evidence'] == evidence
+    assert 'workspace_directory' not in public
+    report = s.morning_report(s.get(uid))
+    assert report['repair_verification'][0]['verification_evidence'] == evidence
+
+
+def test_morning_report_distinguishes_pending_repair_checks(monkeypatch):
+    import json
+    uid = start()['id']
+    class StoredJobs:
+        def list_jobs(self):
+            return [{'id': state, 'run_id': uid, 'state': state, 'task': json.dumps({'issue_id': state}),
+                     'verification_evidence': None} for state in
+                    ('awaiting_review', 'awaiting_reanalysis', 'failed')]
+    monkeypatch.setattr(s, 'repair_orchestrator', lambda: StoredJobs())
+    report = s.morning_report(s.get(uid))
+    assert [item['state'] for item in report['pending_repair_checks']] == ['awaiting_review', 'awaiting_reanalysis']
+    assert report['repair_failures'] == [{'job_id': 'failed', 'state': 'failed'}]
 
 
 def test_morning_report_tracks_only_pending_approval():

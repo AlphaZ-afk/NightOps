@@ -29,6 +29,8 @@ class RepairTask:
     permitted_paths: tuple[str, ...]
     repair_instructions: str
     verification_criteria: tuple[str, ...]
+    executable_checks: tuple[str, ...] = ()
+    require_sonar_reanalysis: bool = False
 
     def __post_init__(self):
         for value in (self.issue_id, self.repair_instructions):
@@ -48,6 +50,11 @@ class RepairTask:
                 or any(not isinstance(item, str) or not item.strip() or len(item) > 4096
                        for item in self.verification_criteria)):
             raise ValueError("Task must specify bounded verification criteria")
+        if (not isinstance(self.executable_checks, tuple)
+                or any(check != 'backend_pytest' for check in self.executable_checks)
+                or len(self.executable_checks) > 1
+                or type(self.require_sonar_reanalysis) is not bool):
+            raise ValueError("Invalid executable checks or reanalysis requirement")
 
 
 @dataclass(frozen=True)
