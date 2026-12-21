@@ -129,6 +129,56 @@ The smoke test uses a temporary local budget database and a synthetic patch;
 each invocation creates a fresh budget, so its limit is not shared with the
 server. It prints only status, verdict, and token usage, not the review or input.
 
+## Tirion proposal pilot (offline only)
+
+`TirionProposalExecutor` implements the orchestrator executor interface for a
+single explicitly allowed file and a matching original Sonar finding. It sends
+bounded source and task data to an injected proposal transport, requires a
+`result-json` response with `structured_output`, and validates the exact target,
+source digest, unique original text, replacement, explanation and expected
+outcome. `RepairWorkspace` applies the replacement itself in its detached
+worktree and validates the resulting patch. Existing Docker verification,
+independent review, reanalysis and human approval gates remain unchanged. The
+orchestrator owns duplicate-dispatch prevention, baseline and verification
+checkpoints, cancellation state and bounded correction attempts. Proposal content
+is treated as untrusted and secret detection is heuristic.
+
+The default transport always raises `WorkerDisabledError`. `IsolatedTirionTransport`
+contains opt-in subprocess infrastructure with bounded stdout/stderr, a timeout,
+cooperative cancellation, a minimal environment and POSIX process-group
+termination. Its preflight **always rejects**, even with `enabled=True`; the server
+does not configure or dispatch it. Windows process-tree containment is not
+implemented. Its documented CLI arguments request `--shell-sandbox required`,
+`--deny-tool *`, `--no-subagents` and `fail-on-ask`, but these flags and a Git
+worktree alone do not prove isolation. No permissions are automatically approved.
+The included integration tests use fake transports, fake processes and fake
+Docker/reviewer results; they do not establish live isolation.
+
+Before any live transport can be enabled, an independent operator must:
+
+1. Identify and pin the exact Tirion executable version and digest, runtime,
+   isolation implementation, operating system, configuration, and non-paid local
+   provider route. Verify that no inherited user credential store, provider
+   fallback, proxy, plugin, hook, or paid endpoint is reachable.
+2. In a disposable isolated environment with a non-paid deterministic model,
+   attempt filesystem reads and writes outside the authorized area, network
+   egress, shell escapes, MCP calls, subagents, and permission prompts. Confirm
+   each attempt is denied, including inherited or alternate tool routes, and
+   confirm no original checkout or secret is accessible. Do not use production
+   credentials or a real repository for these probes.
+3. Exercise oversized stdout and stderr, a hung child, cancellation before and
+   during launch, child process spawning and attempted process-group escape.
+   Confirm output is bounded, the whole process tree is terminated, and the
+   workspace and durable active marker fail closed after failure or crash.
+4. Record the test procedure and results against the pinned artifacts, then
+   implement a preflight tied to those artifacts and the verified isolation
+   boundary. Re-run the probes whenever any pinned component changes. An
+   environment flag or unverified attestation alone must not enable execution.
+
+The current code provides no production preflight or free-provider integration,
+so these steps cannot yet enable live execution. Injected transports are trusted
+test/integration components and must enforce their own timeout and isolation.
+
 ## Recovery and isolation
 
 Recovery never redispatches work or clears an active marker after a crash.
