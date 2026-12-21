@@ -164,10 +164,11 @@ class WorkerOrchestratorTests(unittest.TestCase):
             self.worker.dispatch(job)
             self.assertEqual(self.worker.get(job)['state'], 'failed')
             checkpoints = [e for e in self.worker.events(job) if e['event'] == 'verification_checkpoint']
-            self.assertEqual(len(checkpoints), 3)
+            expected = 3 if status == 'failed' else 1
+            self.assertEqual(len(checkpoints), expected)
             self.assertEqual(checkpoints[-1]['details']['evidence']['results'][0]['status'], status)
             reopened = worker.WorkerOrchestrator(self.database, FakeWorkspace)
-            self.assertEqual(len([e for e in reopened.events(job) if e['event'] == 'verification_checkpoint']), 3)
+            self.assertEqual(len([e for e in reopened.events(job) if e['event'] == 'verification_checkpoint']), expected)
 
     def test_correction_and_stale_or_missing_evidence(self):
         self.worker.verifier = FakeVerifier(['failed', 'passed'])
@@ -248,9 +249,29 @@ class WorkerOrchestratorTests(unittest.TestCase):
     def test_default_executor_is_disabled(self):
         orchestrator = worker.WorkerOrchestrator(self.database, FakeWorkspace)
         job = orchestrator.submit(self.task)
-        with self.assertRaises(worker.WorkerDisabledError):
-            orchestrator.dispatch(job)
+        orchestrator.dispatch(job)
         self.assertEqual(orchestrator.get(job)['state'], 'failed')
+        with self.assertRaises(worker.WorkerDisabledError):
+            worker.DisabledExecutor().execute(self.task, FakeWorkspace(self.task), 'exec')
+        baseline = json.loads(orchestrator.get(job)['verification_evidence'])['baseline']
+        self.assertEqual(baseline['status'], 'not_executed')
+
+    def test_failed_baseline_blocks_executor_and_is_durable(self):
+        class FailedBaseline(FakeVerifier):
+            def baseline(self, task, workspace, execution_id):
+                value = super().baseline(task, workspace, execution_id)
+                value['status'] = 'failed'
+                value['results'][0]['status'] = 'failed'
+                return value
+        self.worker.verifier = FailedBaseline()
+        job = self.worker.submit(self.task)
+        self.worker.dispatch(job)
+        self.assertEqual(self.worker.get(job)['state'], 'failed')
+        self.assertEqual(self.executor.calls, [])
+        reopened = worker.WorkerOrchestrator(self.database, FakeWorkspace)
+        value = json.loads(reopened.get(job)['verification_evidence'])
+        self.assertEqual(value['baseline']['status'], 'failed')
+        self.assertEqual(reopened.events(job)[-2]['event'], 'verification_baseline')
 
     def test_command_builder_does_not_execute_or_invent_modes(self):
         self.assertEqual(worker.build_tirion_command('do work'), ['tirion', '--prompt', 'do work'])

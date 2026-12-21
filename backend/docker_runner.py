@@ -187,7 +187,20 @@ class DockerTestRunner:
             if self._active:
                 self._cancel.set()
 
-    def run(self, command_id, repository, files, *, timeout=120):
+    def image_identity(self):
+        """Resolve the configured local image tag to an immutable image ID."""
+        try:
+            result = subprocess.run(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        identity = result.stdout.decode('ascii', errors='replace').strip()
+        return identity if result.returncode == 0 and re.fullmatch(r'sha256:[0-9a-f]{64}', identity) else None
+
+    def run(self, command_id, repository, files, *, timeout=120, image_id=None, cancellation_event=None):
+        if image_id is not None and (not isinstance(image_id, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id)):
+            raise ValueError('Invalid image identity')
         if command_id not in COMMANDS:
             raise ValueError('Unknown verification command')
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 600:
@@ -227,9 +240,9 @@ class DockerTestRunner:
                         '--env', 'PYTHONPATH=/snapshot/backend',
                         '--env', 'PATH=/runner:/usr/local/bin:/usr/bin:/bin',
                         '--env', 'NIGHTOPS_ROOT=/snapshot', '--env', 'NIGHTOPS_RUNS=/tmp/nightops-runs',
-                        '--env', 'TMPDIR=/tmp', IMAGE, *COMMANDS[command_id]]
-                if self._cancel.is_set() or time.monotonic() - started >= timeout:
-                    cancelled = self._cancel.is_set()
+                        '--env', 'TMPDIR=/tmp', image_id or IMAGE, *COMMANDS[command_id]]
+                if self._cancel.is_set() or (cancellation_event is not None and cancellation_event.is_set()) or time.monotonic() - started >= timeout:
+                    cancelled = self._cancel.is_set() or (cancellation_event is not None and cancellation_event.is_set())
                     timed_out = not cancelled
                 else:
                     process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -245,7 +258,7 @@ class DockerTestRunner:
                     reader = threading.Thread(target=drain, daemon=True)
                     reader.start()
                     while process.poll() is None:
-                        if self._cancel.wait(0.05):
+                        if self._cancel.wait(0.05) or (cancellation_event is not None and cancellation_event.is_set()):
                             cancelled = True
                             break
                         if time.monotonic() - started >= timeout:
@@ -288,4 +301,5 @@ class DockerTestRunner:
                 'output': _sanitized_output(bytes(output)), 'timed_out': timed_out,
                 'cancelled': cancelled, 'cleanup_ok': cleanup_ok,
                 'status': 'passed' if passed else 'failed', 'snapshot_digest': snapshot_digest,
+                'image_id': image_id,
                 'diagnostic': error if error else (None if cleanup_ok else 'Container cleanup could not be confirmed.')}
