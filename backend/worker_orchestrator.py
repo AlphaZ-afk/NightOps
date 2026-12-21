@@ -76,7 +76,7 @@ def _now() -> str:
 def _task(data):
     return RepairTask(data['issue_id'], tuple(data['permitted_paths']), data['repair_instructions'],
                       tuple(data['verification_criteria']), tuple(data.get('executable_checks', ())),
-                      data.get('require_sonar_reanalysis', False))
+                      data.get('require_sonar_reanalysis', False), data.get('sonar_issue_json', ''))
 
 
 def _outcome(value, task, base, execution_id, digest):
@@ -447,7 +447,8 @@ class WorkerOrchestrator:
                 feedback = serialized[:3000]
                 correction_task = RepairTask(task.issue_id, task.permitted_paths,
                     (task.repair_instructions[:900] + '\nVerification failure evidence: ' + feedback)[:4096],
-                    task.verification_criteria, task.executable_checks, task.require_sonar_reanalysis)
+                    task.verification_criteria, task.executable_checks, task.require_sonar_reanalysis,
+                    task.sonar_issue_json)
             else:
                 self._transition(job_id, state, 'failed', execution_id=execution_id)
         except StateConflict:

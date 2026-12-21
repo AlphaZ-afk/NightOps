@@ -13,6 +13,7 @@ from worker_orchestrator import WorkerOrchestrator, StateConflict as WorkerState
 from tirion_worker import RepairTask, WorkerDisabledError
 from repair_workspace import RepairWorkspace, WorkspaceError
 from patch_verifier import DockerPatchVerifier
+from omega_reviewer import OmegaReviewer
 
 BASE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("NIGHTOPS_ROOT", BASE.parent / "app")).resolve(strict=True)
@@ -520,7 +521,10 @@ def repair_orchestrator():
     verifier = None
     if os.getenv('NIGHTOPS_DOCKER_VERIFICATION') == '1':
         files = json.loads(os.getenv('NIGHTOPS_DOCKER_SNAPSHOT_FILES', '[]'))
-        verifier = DockerPatchVerifier(files)
+        reviewer = None
+        if os.getenv('NIGHTOPS_OMEGA_REVIEWER') == '1':
+            reviewer = OmegaReviewer.from_environment(STORE / 'review_budget.db')
+        verifier = DockerPatchVerifier(files, reviewer=reviewer)
     return WorkerOrchestrator(STORE / 'repair_jobs.db', unavailable_workspace, verifier=verifier,
                               workspace_recover=lambda directory: RepairWorkspace.recover(directory, BASE.parent))
 
@@ -585,8 +589,15 @@ def planned_repair(body):
                 or filename.startswith('test_') or filename.endswith('_test.py')
                 or filename == 'conftest.py' or 'tests' in name.split('/')):
             raise ValueError('Unsupported repair type')
+        findings = [row for row in run.get('scan', {}).get('candidates', [])
+                    if isinstance(row, dict) and row.get('key') == item['issue_id']]
+        if len(findings) != 1:
+            raise ValueError('Original Sonar issue unavailable or ambiguous')
+        issue = {key: findings[0].get(key) for key in
+                 ('key', 'rule', 'severity', 'type', 'status', 'message', 'component', 'file', 'line', 'text_range')}
         task = RepairTask(item['issue_id'], (name,), item['repair_instructions'],
-                          tuple(item['verification']), ('backend_pytest',), True)
+                          tuple(item['verification']), ('backend_pytest',), True,
+                          json.dumps(issue, ensure_ascii=True, separators=(',', ':')))
         root = BASE.parent.resolve(strict=True)
         target = root.joinpath(*name.split('/'))
         current = root
