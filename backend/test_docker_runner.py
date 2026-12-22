@@ -223,6 +223,17 @@ class DockerRunnerTests(unittest.TestCase):
                 test_runner.run('backend_pytest', self.root, [self.file], timeout=float('nan'))
             popen.assert_not_called()
 
+    def test_fixture_failure_feedback_never_releases_arbitrary_output(self):
+        output = (b'private credential value\n'
+                  b'FAILED backend/test_core.py::test_eligible[two] - private content\n'
+                  b'FAILED backend/test_core.py::test_eligible[secret] - do not reveal\n'
+                  b'1 failed, 7 passed in 0.1s\n')
+        self.assertEqual(runner._sanitized_output(output),
+                         '1 failed, 7 passed; failed fixture cases: two')
+        self.assertEqual(runner.correction_summary(runner._sanitized_output(output)),
+                         '1 failed, 7 passed; failed fixture cases: two')
+        self.assertEqual(runner.correction_summary('1 failed; private credential'), '')
+
     def test_output_only_keeps_summary_counts(self):
         self.assertEqual(runner._sanitized_output(b'secret\n2 failed, 1 passed in 1.0s\n'), '2 failed, 1 passed')
         self.assertNotIn('secret', runner._sanitized_output(b'secret'))
@@ -279,6 +290,12 @@ def test_docker_runs_real_nightops_backend_snapshot():
                 continue
             files.append(name)
     assert 'backend/server.py' in files and 'backend/test_server.py' in files
+    required = {'backend/windows_execution.py', 'backend/real_planner.py', 'backend/test_real_planner.py'}
+    missing = sorted(required.difference(files))
+    assert not missing, (
+        'Docker snapshot is missing required files: ' + ', '.join(missing) +
+        '. Add them to the Git index before running this integration test; untracked files are deliberately excluded.'
+    )
     result = runner.DockerTestRunner().run('backend_pytest', root, files, timeout=600)
     assert result['status'] == 'passed', result
     assert result['exit_code'] == 0

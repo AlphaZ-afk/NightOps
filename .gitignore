@@ -15,3 +15,10 @@ __pycache__/
 *.html
 !backend/shift.html
 /*.png
+/repair-demo-run/
+/repair-demo-live/
+*.reasoning.sqlite
+*.reasoning.sqlite-journal
+*.reasoning.sqlite-wal
+*.reasoning.sqlite-shm
+next-env.d.ts

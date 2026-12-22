@@ -170,6 +170,21 @@ class WorkerOrchestratorTests(unittest.TestCase):
             reopened = worker.WorkerOrchestrator(self.database, FakeWorkspace)
             self.assertEqual(len([e for e in reopened.events(job) if e['event'] == 'verification_checkpoint']), expected)
 
+    def test_no_change_correction_retry_is_bounded(self):
+        class NoChangeExecutor(FakeExecutor):
+            def execute_correction(self, task, workspace, execution_id, *, feedback, no_change_retry=False):
+                self.calls.append((task, workspace, execution_id))
+                raise worker.NoChangeProposal('no change')
+        self.worker.executor = NoChangeExecutor()
+        self.worker.verifier = FakeVerifier(['failed'])
+        job = self.worker.submit(self.task)
+        with self.assertRaises(worker.NoChangeProposal):
+            self.worker.dispatch(job)
+        self.assertEqual(self.worker.get(job)['state'], 'failed')
+        self.assertEqual(len(self.worker.executor.calls), 3)
+        self.assertEqual(len([e for e in self.worker.events(job) if e['event'] == 'verification_checkpoint']), 1)
+        self.assertEqual(len([e for e in self.worker.events(job) if e['event'] == 'proposal_no_change']), 1)
+
     def test_correction_and_stale_or_missing_evidence(self):
         self.worker.verifier = FakeVerifier(['failed', 'passed'])
         job = self.worker.submit(self.task)

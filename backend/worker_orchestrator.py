@@ -5,7 +5,9 @@ all executors from the previous orchestrator have been stopped externally.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import re
 import json
 import sqlite3
 import uuid
@@ -17,12 +19,18 @@ from typing import Protocol
 
 try:
     from .tirion_worker import RepairTask, WorkerDisabledError
-    from .repair_workspace import RepairWorkspace
+    from .repair_workspace import RepairWorkspace, WorkspaceError
     from .patch_verifier import DisabledVerifier, baseline_satisfied, checks, is_approved
+    from .docker_runner import correction_summary
+    from .tirion_proposal import NoChangeProposal, RejectedCandidate
+    from .omega_reviewer import _check_values
 except ImportError:
     from tirion_worker import RepairTask, WorkerDisabledError
-    from repair_workspace import RepairWorkspace
+    from repair_workspace import RepairWorkspace, WorkspaceError
     from patch_verifier import DisabledVerifier, baseline_satisfied, checks, is_approved
+    from docker_runner import correction_summary
+    from tirion_proposal import NoChangeProposal, RejectedCandidate
+    from omega_reviewer import _check_values
 
 
 STATES = frozenset({"queued", "preparing", "running", "verifying", "awaiting_review", "awaiting_reanalysis", "awaiting_approval",
@@ -42,13 +50,43 @@ TRANSITIONS = {
 }
 
 
+def failure_diagnostic(exc, stage='dispatch'):
+    """Return closed categories, never exception text, paths or provider output."""
+    if isinstance(exc, WorkspaceError):
+        stages = {'workspace', 'workspace_preparation', 'checkpoint_persistence', 'worktree_modification',
+                  'patch_generation', 'patch_validation', 'git_operation'}
+        categories = {'validation_failed', 'sharing_violation', 'reported_sharing_violation',
+                      'path_too_long', 'permission_denied', 'disk_full', 'filesystem_error',
+                      'timeout', 'os_error', 'process_isolation_denied', 'other'}
+        result = {'stage': exc.stage if exc.stage in stages else 'workspace',
+                  'category': exc.category if exc.category in categories else 'unavailable'}
+        if exc.context_stage in stages:
+            result['context_stage'] = exc.context_stage
+        if exc.operation in ('apply', 'clone', 'diff', 'ls-files', 'ls-tree', 'rev-parse', 'worktree', 'cat-file'):
+            result['operation'] = exc.operation
+        return result
+    if isinstance(exc, sqlite3.Error):
+        code = (getattr(exc, 'sqlite_errorcode', 0) or 0) & 255
+        category = 'database_busy' if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) else 'database_error'
+        return {'stage': 'checkpoint_persistence', 'category': category}
+    if isinstance(exc, NoChangeProposal):
+        category = 'no_change_proposal'
+    elif isinstance(exc, WorkerDisabledError):
+        category = 'execution_unavailable'
+    elif isinstance(exc, ValueError):
+        category = 'invalid_input_or_response'
+    else:
+        category = 'unavailable'
+    return {'stage': stage, 'category': category}
+
+
 class StateConflict(RuntimeError):
     """A job changed concurrently or a transition is not permitted."""
 
 
 class WorkerExecutor(Protocol):
-    def execute(self, task: RepairTask, workspace: RepairWorkspace, execution_id: str) -> None:
-        """Perform work synchronously; raise on failure. Never assume a worktree is isolation."""
+    def execute(self, task: RepairTask, workspace: RepairWorkspace, execution_id: str) -> str | None:
+        """Perform work synchronously; proposal executors return the resulting source SHA-256."""
 
     def cancel(self, execution_id: str) -> None:
         """Signal cancellation; returning does not imply that execution has stopped."""
@@ -114,15 +152,45 @@ def _outcome(value, task, base, execution_id, digest):
             and any(row['status'] == 'failed' for row in rows)):
         if value.get('provider') != 'docker' or all(
                 row.get('status') != 'failed' or (type(row.get('exit_code')) is int
-                and row['exit_code'] != 0 and row.get('timed_out') is False
+                and row['exit_code'] == 1 and row.get('timed_out') is False
                 and row.get('cancelled') is False and row.get('cleanup_ok') is True
                 and row.get('command_id') == 'backend_pytest'
                 and row.get('image_id') == baseline.get('image_id')
                 and isinstance(row.get('snapshot_digest'), str)
-                and len(row['snapshot_digest']) == 64)
+                and len(row['snapshot_digest']) == 64
+                and all(char in '0123456789abcdef' for char in row['snapshot_digest'])
+                and row['snapshot_digest'] != baseline.get('snapshot_digest')
+                and row.get('diagnostic') is None
+                and any(part.split(' ', 1)[0].isdigit() and part.endswith(' failed')
+                        and int(part.split(' ', 1)[0]) > 0
+                        for part in correction_summary(row.get('output')).split(';', 1)[0].split(', ')))
                 for row in rows):
             return 'correctable'
     return 'failed'
+
+
+def _candidate_record(result, outcome, source_digest, digest, base, execution_id):
+    if (not isinstance(source_digest, str) or not re.fullmatch('[0-9a-f]{64}', source_digest)
+            or result.get('provider') != 'docker' or result.get('patch_digest') != digest
+            or result.get('base_commit') != base or result.get('execution_id') != execution_id
+            or not result.get('results')):
+        return None
+    row = result['results'][0]
+    if outcome == 'correctable':
+        status = 'failed'
+    elif result.get('status') == 'passed' and row.get('status') == 'passed':
+        status = 'passed'
+    else:
+        return None
+    counts, _, cases = correction_summary(row.get('output')).partition('; failed fixture cases: ')
+    numbers = {key: int(n) for n, key in re.findall(r'([0-9]+) (passed|failed)\b', counts)}
+    return {'execution_id': execution_id, 'base_commit': base, 'source_digest': source_digest,
+            'patch_digest': digest, 'status': status, 'passed': numbers.get('passed', 0),
+            'failed': numbers.get('failed', 0), 'failed_cases': cases.split(', ') if cases else []}
+
+
+def _score(candidate):
+    return (candidate['status'] == 'passed', candidate['passed'], -candidate['failed'])
 
 
 class WorkerOrchestrator:
@@ -212,7 +280,13 @@ class WorkerOrchestrator:
         self.get(job_id)
         with self._connect() as db:
             rows = db.execute("SELECT * FROM worker_events WHERE job_id = ? ORDER BY sequence", (job_id,)).fetchall()
-        return [{**dict(row), "details": json.loads(row["details"])} for row in rows]
+        events = []
+        for row in rows:
+            details = json.loads(row['details'])
+            if row['event'] == 'best_tested_candidate':
+                details.pop('private_patch', None)  # Never export patch bytes via public event/report APIs.
+            events.append({**dict(row), 'details': details})
+        return events
 
     def _transition(self, job_id: str, expected: str, target: str, *, execution_id=None,
                     workspace_directory=None):
@@ -256,8 +330,10 @@ class WorkerOrchestrator:
         state = self.get(job_id)["state"]
         self._transition(job_id, state, "queued")
 
-    def resume_verification(self, job_id: str):
-        """Resume only external checks using a trusted injected verifier, never the executor."""
+    def resume_verification(self, job_id: str, *, review_only=False):
+        """Resume external checks, optionally only review, never coding or tests."""
+        if type(review_only) is not bool:
+            raise ValueError('review_only must be a boolean')
         with self._connect() as db:
             db.execute('BEGIN IMMEDIATE')
             job = db.execute('SELECT * FROM worker_jobs WHERE id=?', (job_id,)).fetchone()
@@ -265,7 +341,10 @@ class WorkerOrchestrator:
                 raise KeyError(job_id)
             if job['state'] not in ('awaiting_review', 'awaiting_reanalysis') or job['active']:
                 raise StateConflict('Verification is not resumable')
-            if self.workspace_recover is None or not callable(getattr(self.verifier, 'resume', None)):
+            method = 'resume_review' if review_only else 'resume'
+            if (self.workspace_recover is None or not callable(getattr(self.verifier, method, None))
+                    or (review_only and (job['state'] != 'awaiting_review'
+                        or not callable(getattr(self.verifier, 'validate_review_inputs', None))))):
                 raise StateConflict('Verification resumption unavailable')
             execution_id, old_state = job['execution_id'], job['state']
             db.execute("UPDATE worker_jobs SET state='verifying', active=1, updated_at=? WHERE id=?",
@@ -286,9 +365,17 @@ class WorkerOrchestrator:
             workspace.validate_patch(patch)
             if hashlib.sha256(patch).hexdigest() != digest:
                 raise StateConflict('Verified patch changed')
-            updates = self.verifier.resume(task, workspace, execution_id, patch,
-                                           json.loads(json.dumps(previous)))
-            if not isinstance(updates, dict) or set(updates) - {'review', 'sonar_reanalysis'}:
+            validate_inputs = getattr(self.verifier, 'validate_review_inputs', None)
+            if callable(validate_inputs):
+                validate_inputs(task, workspace, execution_id, patch, previous)
+            if review_only:
+                updates = self.verifier.resume_review(task, workspace, execution_id, patch,
+                                                      json.loads(json.dumps(previous)))
+            else:
+                updates = self.verifier.resume(task, workspace, execution_id, patch,
+                                               json.loads(json.dumps(previous)))
+            allowed_updates = {'review'} if review_only else {'review', 'sonar_reanalysis'}
+            if not isinstance(updates, dict) or set(updates) - allowed_updates:
                 raise ValueError('Invalid external verification update')
             result = dict(previous)
             for key, update in updates.items():
@@ -299,6 +386,8 @@ class WorkerOrchestrator:
             workspace.validate_patch(patch)
             if workspace.base_commit != base or hashlib.sha256(workspace.generate_patch()).hexdigest() != digest:
                 raise StateConflict('Verified patch changed during verification')
+            if callable(validate_inputs):
+                validate_inputs(task, workspace, execution_id, patch, previous)
             serialized = json.dumps(result, sort_keys=True)
             if len(serialized.encode('utf-8')) > 65536:
                 raise ValueError('Verification evidence exceeds limit')
@@ -384,6 +473,7 @@ class WorkerOrchestrator:
         """Claim exactly once, prepare, execute and validate a patch for approval."""
         execution_id = self._transition(job_id, "queued", "preparing")
         state = "preparing"
+        stage = 'workspace_preparation'
         try:
             job = self.get(job_id)
             task = _task(json.loads(job['task']))
@@ -393,6 +483,7 @@ class WorkerOrchestrator:
             if not isinstance(base, str) or not base:
                 raise ValueError('Workspace base commit missing')
             baseline = self.verifier.baseline(task, workspace, execution_id)
+            stage = 'checkpoint_persistence'
             with self._connect() as db:
                 db.execute('BEGIN IMMEDIATE')
                 checkpoint = json.dumps({'status': 'not_executed', 'baseline': baseline}, sort_keys=True)
@@ -412,21 +503,74 @@ class WorkerOrchestrator:
                              workspace_directory=str(workspace.directory))
             state = "running"
             correction_task = task
-            previous_checks = sum(event['event'] == 'verification_checkpoint' for event in self.events(job_id))
+            correction_feedback = None
+            proposal_calls = 0
+            history = self.events(job_id)
+            previous_checks = sum(event['event'] == 'verification_checkpoint' for event in history)
+            rejected = [e['details'] for e in history if e['event'] == 'candidate_tested'
+                        and e['details']['base_commit'] == base and e['details']['status'] == 'failed']
+            best = next((e['details'] for e in reversed(history) if e['event'] == 'best_tested_candidate'
+                         and e['details']['base_commit'] == base), None)
+            if rejected:
+                correction_feedback = {'failed_checks': [], 'rejected': rejected}
             for correction in range(max(0, 3 - previous_checks)):
                 current = self.get(job_id)
                 if current['state'] != state or current['execution_id'] != execution_id:
                     raise StateConflict('Execution no longer active')
-                self.executor.execute(correction_task, workspace, execution_id)
+                no_change_retry = False
+                while True:
+                    current = self.get(job_id)
+                    if current['state'] != state or current['execution_id'] != execution_id:
+                        raise StateConflict('Execution no longer active')
+                    if proposal_calls >= 3:
+                        raise ValueError('Proposal attempt limit reached')
+                    proposal_calls += 1
+                    try:
+                        stage = 'proposal_execution'
+                        correction_method = getattr(self.executor, 'execute_correction', None)
+                        if correction_feedback is not None and callable(correction_method):
+                            source_digest = correction_method(task, workspace, execution_id, feedback=correction_feedback,
+                                                              no_change_retry=no_change_retry)
+                        else:
+                            source_digest = self.executor.execute(correction_task, workspace, execution_id)
+                        take_explanation = getattr(self.executor, 'take_explanation', None)
+                        explanation = take_explanation(execution_id) if callable(take_explanation) else None
+                        if (isinstance(explanation, dict) and set(explanation) == {'repair_explanation', 'expected_outcome'}
+                                and all(isinstance(value, str) and len(value) <= 4096 for value in explanation.values())):
+                            try:
+                                _check_values(explanation)
+                            except (ValueError, TypeError, RecursionError):
+                                explanation = None
+                            if explanation is not None:
+                                with self._connect() as db:
+                                    self._event(db, job_id, 'proposal_explanation', {'execution_id': execution_id, **explanation})
+                        break
+                    except RejectedCandidate as repeat:
+                        with self._connect() as db:
+                            self._event(db, job_id, 'correction_cycle', {'execution_id': execution_id,
+                                        'source_digest': repeat.digest, 'status': 'rejected_before_docker'})
+                        self._transition(job_id, state, 'failed', execution_id=execution_id)
+                        return
+                    except NoChangeProposal:
+                        if correction_feedback is None or no_change_retry or proposal_calls >= 3:
+                            raise
+                        with self._connect() as db:
+                            self._event(db, job_id, 'proposal_no_change', {'execution_id': execution_id})
+                            db.commit()
+                        no_change_retry = True
                 if correction == 0:
                     self._transition(job_id, state, "verifying", execution_id=execution_id)
                     state = "verifying"
+                stage = 'patch_generation'
                 patch = workspace.generate_patch()
+                stage = 'patch_validation'
                 workspace.validate_patch(patch)
                 digest = hashlib.sha256(patch).hexdigest()
                 if workspace.base_commit != base:
                     raise ValueError('Workspace base changed')
+                stage = 'verification'
                 result = self.verifier.verify(task, workspace, execution_id, patch, baseline)
+                stage = 'checkpoint_persistence'
                 serialized = json.dumps(result, sort_keys=True)
                 if len(serialized.encode('utf-8')) > 65536:
                     result = {'status': 'failed', 'reason': 'verification evidence exceeds limit',
@@ -439,26 +583,59 @@ class WorkerOrchestrator:
                     if changed != 1:
                         raise StateConflict('Verification checkpoint changed')
                     self._event(db, job_id, 'verification_checkpoint', {'attempt': previous_checks + correction + 1, 'execution_id': execution_id, 'evidence': result})
+                    outcome = _outcome(result, task, base, execution_id, digest)
+                    candidate = _candidate_record(result, outcome, source_digest, digest, base, execution_id)
+                    if candidate:
+                        self._event(db, job_id, 'candidate_tested', candidate)
+                        if candidate['status'] == 'failed':
+                            rejected.append(candidate)
+                        if best is None or _score(candidate) > _score(best):
+                            best = candidate
+                            self._event(db, job_id, 'best_tested_candidate',
+                                        {**best, 'private_patch': base64.b64encode(patch).decode('ascii')})
                     db.commit()
-                outcome = _outcome(result, task, base, execution_id, digest)
                 if outcome != 'correctable':
                     self._transition(job_id, state, outcome, execution_id=execution_id)
                     break
-                feedback = serialized[:3000]
+                failed_checks = [{'criterion': row['criterion'], 'status': row['status'],
+                                  'exit_code': row.get('exit_code'),
+                                  'summary': correction_summary(row.get('output'))}
+                                 for row in result['results'] if row.get('status') == 'failed']
+                correction_feedback = {'failed_checks': failed_checks}
+                feedback = json.dumps(correction_feedback, sort_keys=True)[:2500]
+                correction_feedback['rejected'] = rejected
                 correction_task = RepairTask(task.issue_id, task.permitted_paths,
                     (task.repair_instructions[:900] + '\nVerification failure evidence: ' + feedback)[:4096],
                     task.verification_criteria, task.executable_checks, task.require_sonar_reanalysis,
                     task.sonar_issue_json)
             else:
                 self._transition(job_id, state, 'failed', execution_id=execution_id)
-        except StateConflict:
+        except StateConflict as exc:
+            try:
+                with self._connect() as db:
+                    self._event(db, job_id, 'failure_diagnostic', {'execution_id': execution_id,
+                                **failure_diagnostic(exc, stage)})
+            except sqlite3.Error:
+                pass
             raise
-        except Exception:
+        except Exception as exc:
+            diagnostic = failure_diagnostic(exc, stage)
+            try:
+                with self._connect() as db:
+                    self._event(db, job_id, 'failure_diagnostic', {'execution_id': execution_id, **diagnostic})
+            except sqlite3.Error:
+                pass  # Preserve the original exception if the checkpoint store is unavailable.
             try:
                 self._transition(job_id, state, "failed", execution_id=execution_id)
-            except StateConflict:
-                pass  # Cancellation or recovery won the race; do not overwrite it.
+            except (StateConflict, sqlite3.Error):
+                pass  # Never overwrite cancellation or the original exception.
             raise
         finally:
-            with self._connect() as db:
-                db.execute('UPDATE worker_jobs SET active=0 WHERE id=? AND execution_id=?', (job_id, execution_id))
+            import sys
+            pending = sys.exc_info()[0] is not None
+            try:
+                with self._connect() as db:
+                    db.execute('UPDATE worker_jobs SET active=0 WHERE id=? AND execution_id=?', (job_id, execution_id))
+            except sqlite3.Error:
+                if not pending:
+                    raise
