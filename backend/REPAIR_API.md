@@ -104,7 +104,13 @@ put proxy credentials in logs or repository files.
 `NIGHTOPS_REVIEW_DAILY_TOKENS` (40000), `NIGHTOPS_REVIEW_CALL_TOKENS` (4096),
 and `NIGHTOPS_REVIEW_TIMEOUT_SECONDS` (90) bound calls. Daily reservations are
 persisted and never refunded, including on rate limits, failures and timeouts;
-reported token usage and unknown usage are recorded separately. Token limits are
+reported token usage and unknown usage are recorded separately. Where Omega
+reports `reasoningTokens`, the existing `output_tokens` counter includes both
+visible output and reasoning, once each. A separate `<budget database>.reasoning.sqlite`
+sidecar records the reported reasoning subtotal and number of reports without
+migrating the existing budget database. Missing sidecar history is not evidence
+that older calls used no reasoning tokens. Per-call usage retains the separate
+fields, and a reported total must reconcile with their sum. Token limits are
 estimates, not billing controls. Free-tier confirmation is an operator assertion:
 this software cannot verify Groq pricing, remaining free quota, or prevent a
 provider from charging. Do not enable or run the smoke test unless the account
@@ -178,6 +184,226 @@ Before any live transport can be enabled, an independent operator must:
 The current code provides no production preflight or free-provider integration,
 so these steps cannot yet enable live execution. Injected transports are trusted
 test/integration components and must enforce their own timeout and isolation.
+
+## Synthetic end-to-end demonstration
+
+The demo creates a **separate synthetic Git repository**, with an initial fixture
+commit only, under the supplied initially empty directory. It never commits the
+repair. It selects a clearly labeled synthetic Sonar-style maintainability issue
+(`if flag == True`). By default it is synthetic, not a live SonarQube finding.
+Both modes require the local
+`nightops-backend-test` Docker image and run genuine baseline and post-repair
+Docker checks. No image is pulled; build it in advance as described in
+`backend/README.md`. Missing Docker or failed tests fails closed.
+
+From the repository root in PowerShell, with Python dependencies installed:
+
+```powershell
+python backend/repair_demo.py --directory .\repair-demo-run --mode offline
+```
+
+New fixtures test `True`, `False`, `None`, `0`, `1`, `2`, empty strings and
+non-empty strings, including exact `bool` return types. An actual pytest
+assertion failure can trigger bounded correction. Correction prompts include the
+bounded, secret-checked source from the immutable base commit alongside the
+current source and retain the original task instructions. Feedback contains only
+sanitized summary counts and allowlisted fixture case names, never raw test
+output. For the exact controlled fixture, trusted expectations cover all eight
+cases. Expected versus actual values for failed cases are included only when a
+static, non-executing check recognizes the simple `return bool(flag)` function;
+otherwise actual values are withheld rather than inferred from untrusted output.
+Infrastructure errors, timeouts and missing evidence do not trigger coding
+corrections. From the first proposal the fixture supplies concrete JSON inputs,
+expected values and exact return types, and requires equality rather than truthiness.
+
+Each `candidate_tested` event binds the source and patch digests to the job,
+execution, base commit, test counts and allowlisted failed cases. Corrections see
+at most two rejected summaries, not rejected code or logs. Repeating an exact
+failed source for the same base stops the job with `correction_cycle` before
+applying it or running Docker again. This does not detect semantic equivalents
+with different source bytes. `best_tested_candidate` records improvements by
+passing status, then more passes and fewer failures. Its patch is stored privately
+in the local event database, omitted from public events and reports, and never
+restored or authorized for delivery by this ranking. A 7/8 result still fails.
+Historical checkpoints without candidate metadata are not backfilled.
+
+Workspace failures now emit closed `failure_diagnostic` stage/category values in
+job events and the demo's `dispatch_error`; raw exception text, paths, Git output
+and credentials are excluded. Diagnostics distinguish worktree modification,
+patch generation, validation, Git operations and checkpoint persistence. If the
+job database itself is unavailable, persisting the diagnostic or transitioning
+the job may fail; the original exception is retained and the active marker may
+require external reconciliation. Historical events cannot identify a cause that
+was not recorded.
+
+Atomic source and checkpoint replacement retries at most twice, and only for
+Windows error 32 (sharing violation) or 33 (lock violation). Before a retry the
+source and temporary file are revalidated. Generic access denied, Git failures,
+SQLite lock errors, provider calls and uncertain outcomes are not retried.
+Checkpoint writes use a unique temporary file, check for intervening changes,
+and update in-memory events only after successful replacement. These checks are
+not an interprocess lock; operators must still avoid concurrent workspace writers. A missing `patch_validated` event after two
+`patch_generated` events is consistent with reverse-Git validation or its
+following checkpoint failing; it does not prove which happened or that Windows
+locking was responsible.
+
+Offline mode deterministically replaces the fixture's Boolean literal comparison
+with an equality operation and Boolean conversion, preserving its original
+behavior and return type. It does not call an AI provider or claim a successful
+SonarQube reanalysis. Independent review and SonarQube reanalysis remain
+`not_executed`, so approval is blocked.
+
+For a **fresh** live Omega demonstration, use an initially empty new directory;
+do not delete or alter an existing demo's databases. The following configuration
+allows one initial proposal, up to two bounded corrections, and one independent
+review (four requests and up to 16,384 locally reserved tokens). A correction is
+only attempted after qualifying failed test evidence; it is not guaranteed to
+succeed. A validated identical replacement is classified as `no_change_proposal`;
+on a correction, one additional distinct prompt may be attempted within the
+three-proposal ceiling. Proposal reservations protect one remaining request and
+its token (and, in paid mode, monetary) allowance for independent review. They do
+not guarantee that review succeeds or bypass a provider quota. Verify your account's actual available quota and billing controls first,
+and explicitly enable free-tier-only mode:
+
+```powershell
+$env:GROQ_API_KEY = '<your Groq API key>'
+$env:NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED = '1'
+$env:NIGHTOPS_DEMO_LIVE = '1'
+$env:NIGHTOPS_FREE_TIER_ONLY = '1'
+$env:NIGHTOPS_REVIEW_MODEL = 'groq:openai/gpt-oss-20b'
+$env:NIGHTOPS_REVIEW_MAX_REQUESTS = '4'
+$env:NIGHTOPS_REVIEW_DAILY_TOKENS = '16384'
+$env:NIGHTOPS_REVIEW_CALL_TOKENS = '4096'
+python backend/repair_demo.py --directory .\repair-demo-live\fresh-2b7 --mode live
+Remove-Item Env:NIGHTOPS_DEMO_LIVE
+```
+
+Free-tier mode requires `NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED=1` and permits only
+`groq:` models. It pins the selected model and limits to the demo database and
+never falls back to another model or provider. The hard ceilings are 10 requests
+per UTC day, 40,000 reserved tokens per UTC day, and 4,096 tokens per request;
+the variables above can set lower ceilings. Proposal and review share the same
+reservations. Four requests leave no extra reservation for a failed review or
+other additional call after two corrections; quota exhaustion is not reset to
+make room. Only one request may be in flight, and a crash while it is in
+flight requires reconciliation rather than a retry. Exhausting a local limit,
+provider rate limiting or reported quota exhaustion stops subsequent requests
+in that demo, including after restart. Missing or excessive provider token
+usage also stops calls and does not accept that response as review or proposal
+evidence. Stop reasons and token usage are recorded in the local report. Both
+proposal and reviewer request up to 1,536 output tokens within the existing
+per-call reservation; the allowance shrinks for smaller budgets or larger inputs.
+Both request `low` reasoning effort only for `groq:openai/gpt-oss-20b`, supported
+by the installed Omega run-model settings and Groq adapter. Other models are not
+given an unverified effort value. Reasoning tokens reported by Omega count toward
+the per-call limit, in addition to input and visible output; they are not added a
+second time from `totalTokens`.
+
+Free-tier mode does **not** require monetary budget or token-rate variables. Its
+local token accounting is not a provider billing record: the confirmation is an
+operator assertion, not proof that Groq enforces zero billing. Independently
+verify your account's billing and quota controls before making any live call.
+Limits are per demo directory, not account-wide; creating another directory
+does not reset the provider's quota and must not be used to evade limits.
+
+To explicitly resume **only** an existing pending independent review, retain the
+original model, mode and pinned limits, configure the same required confirmation
+and credentials, and run:
+
+```powershell
+$env:NIGHTOPS_DEMO_LIVE = '1'
+python backend/repair_demo.py --directory .\repair-demo-live\fresh-2b7 --mode live --resume-review
+Remove-Item Env:NIGHTOPS_DEMO_LIVE
+```
+
+The existing job must be inactive and awaiting review. The verifier recomputes
+the tracked-file snapshot digest and checks the immutable Docker image, base,
+patch, original baseline and post-repair evidence both before and after review;
+it does not rerun coding, Docker tests or SonarQube analysis. Every new review
+requires another normal budget reservation. Exhausted, rate-limited, uncertain,
+or in-flight budgets remain blocked; this command does not reset or increase
+limits or authorize a provider charge. Missing SonarQube reanalysis and human
+approval still block delivery. Review-only resumption of a historical fixture
+retains its historical test evidence: it does **not** retroactively run the new
+non-boolean tests or claim that they passed. Use a new fixture run to obtain
+that stronger test evidence. Existing runtime databases are not migrated by
+this feature.
+
+The morning report's `repair_lifecycle` distinguishes a persisted generated
+patch, rejected verification checkpoints, a subsequent correction checkpoint,
+passing patch verification, a bound independent review (including rejection),
+and the separate `awaiting_approval` state. `verified` means the recorded repair
+tests passed; it does not by itself mean that review, SonarQube reanalysis or
+human approval passed. Correction classifications describe observed checkpoints,
+not proposals that failed before a checkpoint; unavailable history is reported
+as unknown rather than guessed. An unobserved patch is likewise not asserted to
+have never been generated.
+
+For the existing paid-budget path, set `NIGHTOPS_FREE_TIER_ONLY=0` and configure
+positive `NIGHTOPS_COST_BUDGET_USD`, `NIGHTOPS_INPUT_USD_PER_MILLION`, and
+`NIGHTOPS_OUTPUT_USD_PER_MILLION` with independently verified values. Existing
+paid-mode reservations and approval safeguards remain in force.
+
+To select a real issue instead, first analyze the same fixture source in your
+SonarQube project and identify its `python:S1125` issue at line 2 of
+`backend/core.py`. Configure the existing read-only SonarQube client and pass
+its exact issue key (the branch is optional):
+
+```powershell
+$env:NIGHTOPS_DEMO_LIVE = '1'
+$env:SONAR_TOKEN = '<your read-only SonarQube token>'
+$env:SONAR_PROJECT_KEY = '<your fixture project key>'
+$env:SONAR_BRANCH = '<your analyzed branch>'
+python backend/repair_demo.py --directory .\repair-demo-sonar --mode live --sonar-issue '<issue key>'
+```
+
+The same live-mode Groq and budget variables above must also be set. The
+read-only selection requires a unique matching issue, path, rule and line; it
+does not prove that the remote analysis corresponds to the fixture commit. The
+operator must verify that correspondence. A first live invocation can create
+the fixture before selection fails; analyze the generated `fixture` directory,
+then rerun with the actual issue key. The selected finding is checkpointed
+and not re-fetched on restart. This selection does not perform reanalysis after
+repair and does not satisfy that approval gate.
+
+Proposal diagnostics are persisted as closed, sanitized category names in a
+separate `proposal_calls.sqlite.diagnostics.sqlite` database and included in `morning-report.json` under
+`proposal_diagnostics`. Categories distinguish network connectivity,
+authentication, rate limiting, quota exhaustion, model availability, missing
+usage, invalid or incomplete responses, output-token exhaustion, provider or
+subprocess timeout, and unavailable budget. A category is a best-effort
+classification of available error metadata, not proof of a root cause. Model
+output, credentials, proxy values and provider error messages are not included
+in diagnostics. The optional `NIGHTOPS_REVIEW_INHERIT_PROXY=1` setting applies
+to both proposal and review calls through the same restricted subprocess
+environment. Provider usage and budget reservations are accounted separately;
+reported usage is preserved even when an incomplete response is rejected.
+
+Older pending checkpoints did not store an execution ID or diagnostic category.
+A crash between checkpoint creation and its diagnostic sidecar can have the same
+appearance. The report counts these as `legacy_pending_without_execution_id`; it cannot
+infer their individual cause from `unknown_usage` or retrospectively attribute
+them to an execution. They remain pending and are not retried automatically.
+
+The proposal and reviewer share the persistent `NIGHTOPS_REVIEW_*` request and
+token reservations. Only paid-budget mode additionally reserves an estimated
+amount at the higher configured token rate. Neither local accounting mode is a
+provider billing record. The proposal
+call stores an at-most-once reservation before sending: a crash, cancellation,
+rate limit, or ambiguous response leaves the call pending and prevents replay.
+`jobs.sqlite`, `proposal_calls.sqlite`, `budget.sqlite`, `demo.json`,
+`proposed.patch`, and `morning-report.json` retain checkpoints and evidence.
+The demo report embeds the same morning-report format used by the server endpoint.
+Re-running the same command reads the saved job and never redispatches a job
+that has already started. `.demo.lock` is a persistent file with an OS-held lock;
+the OS releases the lock on process exit. A crash may leave an active job marker;
+never clear that marker until an operator has confirmed every previous process is
+stopped and reconciled uncertain provider calls. Such jobs are not
+automatically resumed. Inactive preparing/running/verifying checkpoints are
+marked interrupted on restart; completed jobs and queued jobs are recovered
+without replaying a started provider call. This conservative recovery does not
+reconstruct a lost provider response or run a live SonarQube reanalysis. Human approval remains
+blocked until all real evidence is present and independently validated.
 
 ## Recovery and isolation
 

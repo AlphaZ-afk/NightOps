@@ -133,7 +133,10 @@ function Brand(){return <a className="word" href="#overview"><Moon fill="white"/
 export default function Landing(){
  const [open,set]=useState(false),[step,pick]=useState(0)
  const [scene,selectScene]=useState(0)
- const reduce=useReducedMotion()
+ const preference=useReducedMotion()
+ const [ready,setReady]=useState(false)
+ useEffect(()=>setReady(true),[])
+ const reduce=ready && preference
  const [paused,freeze]=useState(false),[agent,choose]=useState(0),[running,setAuto]=useState(true)
  const still=!!reduce||paused
  const auto=running&&!still
@@ -149,7 +152,7 @@ export default function Landing(){
  return <div className={still?"landing stopped":"landing"} id="overview"><Stars still={still}/>
  <div className="frame">
  <div className="mast"><Brand/><div className={'links '+(open?'shown':'')}>{links.map(l=><a key={l} href={'#'+l.toLowerCase().replaceAll(' ','-')} onClick={()=>set(false)}>{l}</a>)}</div>
- <a className="pill" href="#workspace">Open demo</a><button aria-label="Menu" aria-expanded={open} onClick={()=>set(!open)}>{open?<X/>:<Menu/>}</button></div>
+ <a className="pill" href="#demo">Open demo</a><button aria-label="Menu" aria-expanded={open} onClick={()=>set(!open)}>{open?<X/>:<Menu/>}</button></div>
  <div className="sky">
  <Landscape still={still}/>
  {!reduce&&<button className="freeze" aria-label={paused?'Play animations':'Pause animations'} onClick={()=>freeze(!paused)}>{paused?<Play/>:<Pause/>}</button>}
@@ -215,7 +218,7 @@ export default function Landing(){
  <Reveal id="integrations" still={still}>
  <div className="eclipse"><Universe still={still}/><motion.div className="horizon" initial={still?false:{y:75}} whileInView={{y:0}} transition={{duration:1.8}}/>
  <div className="kicker">05 / Agent workspace</div>
- <h2>Take the <em>night shift.</em></h2><p>Choose a repository and follow a simulated fix from diagnosis to approval. No GitHub account or credentials required.</p>
+ <h2>Take the <em>night shift.</em></h2><p>Check local TypeScript, plan SonarQube repairs or open a saved report. You decide whether to export a patch.</p>
  <a href="#workspace" className="pill">Open NightOps <ArrowUpRight/></a></div></Reveal>
  <div className="mast"><Brand/><a href="#overview">Back to top ↑</a></div>
  </div>

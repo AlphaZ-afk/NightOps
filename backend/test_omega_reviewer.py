@@ -69,6 +69,61 @@ def test_pass_is_bound_and_does_not_bypass_sonar(tmp_path):
         assert db.execute('SELECT requests, reserved_tokens, input_tokens, output_tokens FROM reviewer_budget').fetchone() == (1, 4096, 100, 20)
 
 
+def test_reasoning_usage_is_separate_and_counted_once_without_budget_schema_migration(tmp_path):
+    database = tmp_path / 'budget.sqlite'
+    reviewer = OmegaReviewer(database)
+    day = reviewer._reserve()
+    usage = {'inputTokens': 100, 'outputTokens': 20, 'reasoningTokens': 30, 'totalTokens': 150}
+    assert reviewer._record(day, usage) == usage
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute('SELECT requests,reserved_tokens,input_tokens,output_tokens,unknown_usage FROM reviewer_budget').fetchone() == (1, 4096, 100, 50, 0)
+        assert [row[1] for row in db.execute('PRAGMA table_info(reviewer_budget)')] == [
+            'day', 'requests', 'reserved_tokens', 'input_tokens', 'output_tokens', 'unknown_usage']
+    with closing(sqlite3.connect(str(database) + '.reasoning.sqlite')) as db:
+        assert db.execute('SELECT day,tokens,calls FROM daily_reasoning').fetchone() == (day, 30, 1)
+
+
+@pytest.mark.parametrize(('stderr', 'expected'), [(b'RATE_LIMIT', 'rate_limited'),
+    (b'QUOTA_EXHAUSTED', 'quota_exhausted'),
+    (b'NIGHTOPS_DIAGNOSTIC:network_connectivity_failure', 'network_connectivity_failure'),
+    (b'NIGHTOPS_DIAGNOSTIC:authentication_failure', 'authentication_failure'),
+    (b'NIGHTOPS_DIAGNOSTIC:model_unavailable', 'model_unavailable'),
+    (b'NIGHTOPS_DIAGNOSTIC:invalid_response', 'invalid_response'),
+    (b'NIGHTOPS_DIAGNOSTIC:output_token_exhaustion', 'output_token_exhaustion'),
+    (b'NIGHTOPS_DIAGNOSTIC:example-secret-value', 'unavailable')])
+def test_provider_limit_error_is_classified_without_leaking_output(tmp_path, monkeypatch, stderr, expected):
+    monkeypatch.setenv('GROQ_API_KEY', 'example-secret-value')
+    monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(
+        returncode=1, stdout=b'private data', stderr=stderr))
+    reviewer = OmegaReviewer(tmp_path / 'budget.sqlite')
+    assert reviewer._invoke({'model': 'groq:openai/gpt-oss-20b'}) == {'error': expected}
+
+
+def test_missing_api_key_is_a_sanitized_authentication_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.delenv('GROQ_API_KEY', raising=False)
+    monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs: pytest.fail('unexpected provider invocation'))
+    reviewer = OmegaReviewer(tmp_path / 'budget.sqlite')
+    assert reviewer._invoke({'model': 'groq:openai/gpt-oss-20b'}) == {'error': 'authentication_failure'}
+
+
+def test_subprocess_timeout_is_a_sanitized_diagnostic(tmp_path, monkeypatch):
+    monkeypatch.setenv('GROQ_API_KEY', 'example-secret-value')
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired('secret-command', 1, output=b'secret-output')
+    monkeypatch.setattr(subprocess, 'run', timeout)
+    reviewer = OmegaReviewer(tmp_path / 'budget.sqlite')
+    assert reviewer._invoke({'model': 'groq:openai/gpt-oss-20b'}) == {'error': 'subprocess_timeout'}
+
+
+def test_non_strict_review_reports_missing_usage_without_fabricating_it(tmp_path):
+    reply = response()
+    reply['usage'] = None
+    _, value = setup_review(tmp_path, lambda request: reply)
+    assert value['review']['status'] == 'passed'
+    assert value['review']['usage'] is None
+    assert value['review']['diagnostic_category'] == 'missing_usage_information'
+
+
 def test_hold_rejects_patch(tmp_path):
     workspace, value = setup_review(tmp_path, lambda request: response('HOLD'))
     assert value['review']['status'] == 'failed'

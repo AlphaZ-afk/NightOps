@@ -2,6 +2,7 @@
 import {useState,useEffect,useRef} from 'react'
 import {motion,useReducedMotion} from 'framer-motion'
 import {Moon,PanelLeft,SquarePen,GitBranch,FolderGit2,ArrowUp,Pause,Play,Square,Check,ShieldCheck,LoaderCircle,Terminal,ArrowUpRight,X,FileCode2,Download,ChevronDown} from 'lucide-react'
+import RunWorkspace from './RunWorkspace'
 import Landing,{Landscape} from './Landing'
 import {repos,titles,changes,fixtures} from './data'
 
@@ -32,12 +33,13 @@ export default function App(){
  useEffect(()=>{
   function sync(){
    const h=location.hash.slice(1)
-   set(h==='workspace'||h==='review-284'?h:'')
-   requestAnimationFrame(()=>{if(!h||h==='workspace'||h==='review-284')window.scrollTo(0,0);else document.getElementById(h)?.scrollIntoView()})
+   set(h==='workspace'||h==='demo'||h==='review-284'?h:'')
+   requestAnimationFrame(()=>{if(!h||h==='workspace'||h==='demo'||h==='review-284')window.scrollTo(0,0);else document.getElementById(h)?.scrollIntoView()})
   }
   sync();window.addEventListener('hashchange',sync)
   return ()=>window.removeEventListener('hashchange',sync)
  },[])
+ if(route==='workspace')return <RunWorkspace/>
  return route?<Workspace key={route} review={route==='review-284'}/>:<Landing/>
 }
 function Workspace({review}:{review:boolean}){

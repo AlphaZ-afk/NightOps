@@ -94,6 +94,299 @@ def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
         assert create().status_code == 422
 
 
+def test_workspace_demo_dispatch_and_restoration(monkeypatch):
+    import json
+    calls = []
+    class DeferredThread:
+        def __init__(self, *, target, args, daemon):
+            calls.append((target, args))
+        def start(self):
+            pass
+    monkeypatch.setattr(s.threading, 'Thread', DeferredThread)
+    with TestClient(s.app) as client:
+        headers = {'origin': 'http://testserver'}
+        response = client.post('/api/repair-demos', headers=headers, json={'mode': 'offline'})
+        assert response.status_code == 201
+        uid = response.json()['id']
+        assert len(calls) == 1
+        snapshot = client.get('/api/repair-demos/' + uid).json()
+        assert snapshot['active'] and not snapshot['interrupted'] and snapshot['events'] == []
+        assert client.get('/api/repair-demos').json()['demos'][0]['id'] == uid
+        assert client.get('/api/repair-demos/' + uid + '/report').status_code == 409
+        with s.DEMO_LOCK:
+            s.DEMO_ACTIVE.remove(uid)
+        assert client.get('/api/repair-demos/' + uid).json()['interrupted']
+        assert len(calls) == 1
+        assert client.get('/api/repair-demos/not-an-id').status_code == 404
+        assert client.post('/api/repair-demos', headers=headers, json={'mode': 'offline', 'path': '../x'}).status_code == 422
+
+
+def test_persisted_demo_database_listing_detail_and_report(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from worker_orchestrator import WorkerOrchestrator
+    root = tmp_path / 'store # percent%'
+    root.mkdir()
+    monkeypatch.setattr(s, 'STORE', root)
+    uid = 'b' * 32
+    directory = s.demo_root() / uid
+    directory.mkdir()
+    (directory / 'workspace.json').write_text(json.dumps({'mode': 'offline', 'created_at': '2025-01-01'}), encoding='utf-8')
+    worker = WorkerOrchestrator(directory / 'jobs.sqlite', lambda task: None)
+    job_id = worker.submit(s.RepairTask('issue', ('backend/core.py',), 'Repair', ('Run tests',)))
+    (directory / 'demo.json').write_text(json.dumps({'job_id': job_id}), encoding='utf-8')
+    report = {'job': {'id': job_id}, 'note': 'persisted evidence'}
+    (directory / 'morning-report.json').write_text(json.dumps(report), encoding='utf-8')
+    uri = s.readonly_sqlite_uri(directory / 'jobs.sqlite')
+    assert '%23' in uri and '%25' in uri and uri.endswith('?mode=ro')
+    if os.name == 'nt':
+        assert not uri.startswith('file://%3F')
+        assert s.readonly_sqlite_uri(s.filesystem_path(directory / 'jobs.sqlite')) == uri
+    with sqlite3.connect(uri, uri=True) as db:
+        with pytest.raises(sqlite3.OperationalError, match='readonly'):
+            db.execute('DELETE FROM worker_jobs')
+    with TestClient(s.app) as client:
+        detail = client.get('/api/repair-demos/' + uid)
+        assert detail.status_code == 200
+        assert detail.json()['job']['id'] == job_id
+        assert detail.json()['events'][0]['event'] == 'submitted'
+        listing = client.get('/api/repair-demos')
+        assert listing.status_code == 200 and listing.json()['demos'][0]['job']['id'] == job_id
+        downloaded = client.get('/api/repair-demos/' + uid + '/report')
+        assert downloaded.status_code == 200 and downloaded.json() == report
+    assert worker.get(job_id)['state'] == 'queued'
+
+
+def test_readonly_sqlite_uri_never_creates_missing_database(tmp_path):
+    missing = tmp_path / 'missing.sqlite'
+    with pytest.raises(FileNotFoundError):
+        s.readonly_sqlite_uri(missing)
+    assert not missing.exists()
+
+
+def test_workspace_demo_live_fails_closed(monkeypatch):
+    monkeypatch.delenv('NIGHTOPS_DEMO_LIVE', raising=False)
+    with TestClient(s.app) as client:
+        response = client.post('/api/repair-demos', headers={'origin': 'http://testserver'}, json={'mode': 'live'})
+        assert response.status_code == 409
+        assert 'FREE_TIER' in response.json()['detail']
+
+
+def test_finding_investigation_pins_local_source_without_claiming_sonar_revision(tmp_path, monkeypatch):
+    import json
+    backend = tmp_path / 'backend'
+    backend.mkdir()
+    (backend / 'core.py').write_bytes(b'value = 1\n')
+    monkeypatch.setattr(s, 'BASE', backend)
+    uid = start()['id']
+    paused = s.get(uid)
+    paused['paused'] = True
+    s.record(paused, 'Paused for investigation test')
+    issue = {'key': 'issue', 'file': 'backend/core.py', 'line': 1}
+    task = s.RepairTask('issue', ('backend/core.py',), 'Repair', ('Run tests',), sonar_issue_json=json.dumps(issue))
+    monkeypatch.setattr(s, 'planned_repair', lambda body: task)
+    commit = 'a' * 40
+    def git(root, *args):
+        if args[0] == 'rev-parse':
+            return commit.encode()
+        if args[0] == 'ls-tree':
+            return b'100644 blob ' + b'b' * 40 + b'\tbackend/core.py\0'
+        if args[:2] == ('cat-file', '-s'):
+            return b'10'
+        if args[0] == 'cat-file':
+            return b'value = 1\n'
+        pytest.fail('unexpected git operation')
+    monkeypatch.setattr(s, 'workspace_git', git)
+    with TestClient(s.app) as client:
+        response = client.post('/api/runs/' + uid + '/investigation', headers={'origin':'http://testserver'}, json={'issue_id':'issue'})
+        assert response.status_code == 200
+        assert response.json()['base_commit'] == commit
+        assert response.json()['sonar_revision'] == 'unverified'
+        assert s.get(uid)['investigations'][0]['issue_id'] == 'issue'
+        (backend / 'core.py').write_bytes(b'value = 2\n')
+        assert client.post('/api/runs/' + uid + '/investigation', headers={'origin':'http://testserver'}, json={'issue_id':'issue'}).status_code == 409
+        assert len(s.get(uid)['investigations']) == 1
+
+
+def test_finding_investigation_rejects_revision_change(tmp_path, monkeypatch):
+    import json
+    backend = tmp_path / 'backend'
+    backend.mkdir()
+    (backend / 'core.py').write_bytes(b'value = 1\n')
+    monkeypatch.setattr(s, 'BASE', backend)
+    uid = start()['id']
+    task = s.RepairTask('issue', ('backend/core.py',), 'Repair', ('Run tests',),
+                        sonar_issue_json=json.dumps({'key':'issue', 'file':'backend/core.py', 'line':1}))
+    monkeypatch.setattr(s, 'planned_repair', lambda body: task)
+    revisions = iter([b'a' * 40, b'b' * 40])
+    def git(root, *args):
+        if args[0] == 'rev-parse': return next(revisions)
+        if args[0] == 'ls-tree': return b'100644 blob ' + b'c' * 40 + b'\tbackend/core.py\0'
+        if args[:2] == ('cat-file', '-s'): return b'10'
+        return b'value = 1\n'
+    monkeypatch.setattr(s, 'workspace_git', git)
+    with pytest.raises(s.HTTPException) as error:
+        s.investigate_finding(uid, s.InvestigationSubmission(issue_id='issue'))
+    assert error.value.status_code == 409
+    assert not s.get(uid).get('investigations')
+
+
+def test_real_repair_and_planning_fail_closed_without_opt_in(monkeypatch):
+    monkeypatch.delenv('NIGHTOPS_FREE_TIER_ONLY', raising=False)
+    monkeypatch.delenv('NIGHTOPS_REAL_REPAIR_ENABLED', raising=False)
+    monkeypatch.setattr(s, 'get', lambda uid: pytest.fail('configuration must be checked first'))
+    monkeypatch.setattr(s, 'planned_repair', lambda body: pytest.fail('configuration must be checked first'))
+    with pytest.raises(s.HTTPException) as planning:
+        s.free_tier_plan('a' * 32)
+    assert planning.value.status_code == 409
+    with pytest.raises(s.HTTPException) as repair:
+        s.start_real_repair(s.RealRepairStart(run_id='a' * 32, issue_id='issue'))
+    assert repair.value.status_code == 409
+
+
+def test_real_repair_creation_and_refresh_do_not_redispatch(tmp_path, monkeypatch):
+    import json
+    repo = tmp_path / 'repo'
+    backend = repo / 'backend'
+    backend.mkdir(parents=True)
+    store = tmp_path / 'private-store'
+    store.mkdir()
+    monkeypatch.setattr(s, 'BASE', backend)
+    monkeypatch.setattr(s, 'STORE', store)
+    commit = 'a' * 40
+    issue = {'key':'issue', 'file':'backend/core.py', 'line':1}
+    task = s.RepairTask('issue', ('backend/core.py',), 'Repair', ('Run tests',),
+                        ('backend_pytest',), True, json.dumps(issue))
+    run = {'id':'b' * 32, 'source':'sonarqube', 'phase':'complete',
+           'free_tier_plan':{'issue_ids':['issue'], 'base_commit':commit}, 'events':[]}
+    monkeypatch.setattr(s, 'get', lambda uid: run)
+    monkeypatch.setattr(s, 'planned_repair', lambda body: task)
+    monkeypatch.setattr(s, 'investigate_finding', lambda uid, body: {
+        'base_commit':commit, 'source_sha256':'c' * 64, 'issue_id':'issue'})
+    monkeypatch.setattr(s.FreeTierDemoBudget, 'from_environment', lambda path: object())
+    for key in ('NIGHTOPS_REAL_REPAIR_ENABLED', 'NIGHTOPS_DOCKER_VERIFICATION',
+                'NIGHTOPS_FREE_TIER_ONLY', 'NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setenv('GROQ_API_KEY', 'test-secret')
+    monkeypatch.setenv('NIGHTOPS_REPAIR_REPOSITORIES', json.dumps([str(repo.resolve())]))
+    monkeypatch.setenv('NIGHTOPS_DOCKER_SNAPSHOT_FILES', json.dumps(['backend/core.py', 'backend/test_core.py']))
+    threads = []
+    class DeferredThread:
+        def __init__(self, *, target, args, daemon): threads.append((target, args))
+        def start(self): pass
+    monkeypatch.setattr(s.threading, 'Thread', DeferredThread)
+    uid = s.start_real_repair(s.RealRepairStart(run_id=run['id'], issue_id='issue'))['id']
+    assert len(threads) == 1
+    assert s.start_real_repair(s.RealRepairStart(run_id=run['id'], issue_id='issue'))['id'] == uid
+    assert len(threads) == 1
+    first = s.real_snapshot(uid)
+    assert first['job']['state'] == 'queued' and first['job']['attempts'] == 0
+    assert first['events'][0]['event'] == 'submitted'
+    assert 'workspace_directory' not in first['job']
+    with s.REAL_LOCK:
+        s.REAL_ACTIVE.remove(uid)
+    restored = s.real_snapshot(uid)
+    assert not restored['active'] and restored['job']['attempts'] == 0
+    assert len(threads) == 1
+    with pytest.raises(s.HTTPException):
+        s.approve_real_repair(uid, s.RepairApproval(patch_digest='wrong', execution_id='wrong'))
+    assert s.real_repair_report(uid).status_code == 200
+
+
+def test_real_repair_wires_shared_budget_to_proposal_and_independent_review(tmp_path, monkeypatch):
+    repo = tmp_path / 'repo'
+    backend = repo / 'backend'
+    backend.mkdir(parents=True)
+    store = tmp_path / 'store'
+    store.mkdir()
+    directory = store / 'repair'
+    directory.mkdir()
+    monkeypatch.setattr(s, 'BASE', backend)
+    monkeypatch.setattr(s, 'STORE', store)
+    budget = object()
+    seen = {}
+    def configured_budget(path):
+        seen['budget_path'] = path
+        return budget
+    monkeypatch.setattr(s.FreeTierDemoBudget, 'from_environment', configured_budget)
+    class Transport:
+        def __init__(self, path, received, *, preserve_review):
+            seen['transport'] = (received, preserve_review)
+    class Executor:
+        def __init__(self, transport): seen['executor'] = transport
+    class Verifier:
+        def __init__(self, files, *, reviewer): seen['verifier'] = (files, reviewer)
+    class Worker:
+        def __init__(self, *args, **kwargs): seen['worker'] = kwargs
+    monkeypatch.setattr(s, 'OmegaProposalTransport', Transport)
+    monkeypatch.setattr(s, 'TirionProposalExecutor', Executor)
+    monkeypatch.setattr(s, 'DockerPatchVerifier', Verifier)
+    monkeypatch.setattr(s, 'WorkerOrchestrator', Worker)
+    state = {'repository':str(repo.resolve()), 'base_commit':'a' * 40,
+             'snapshot_files':['backend/core.py', 'backend/test_core.py']}
+    s.real_orchestrator(directory, state, execute=True)
+    assert seen['budget_path'].name == 'free-tier-budget.sqlite'
+    assert seen['transport'] == (budget, True)
+    assert seen['verifier'] == (state['snapshot_files'], budget)
+    assert isinstance(seen['executor'], Transport)
+
+
+def test_real_repair_failed_baseline_persists_without_proposal_or_redispatch(tmp_path, monkeypatch):
+    import json
+    repo = tmp_path / 'repo'
+    backend = repo / 'backend'
+    backend.mkdir(parents=True)
+    store = tmp_path / 'store'
+    store.mkdir()
+    monkeypatch.setattr(s, 'BASE', backend)
+    monkeypatch.setattr(s, 'STORE', store)
+    uid = 'd' * 32
+    directory = s.real_root() / uid
+    directory.mkdir()
+    commit = 'a' * 40
+    state = {'repository':str(repo.resolve()), 'run_id':'b' * 32, 'issue_id':'issue',
+             'base_commit':commit, 'source_sha256':'c' * 64, 'snapshot_files':['backend/core.py'], 'created_at':'now'}
+    worker = s.real_orchestrator(directory, state)
+    task = s.RepairTask('issue', ('backend/core.py',), 'Repair', ('Run tests',),
+                        ('backend_pytest',), True,
+                        json.dumps({'key':'issue', 'file':'backend/core.py', 'line':1}))
+    state['job_id'] = worker.submit(task, run_id=state['run_id'])
+    s.write_json(directory / 'state.json', state)
+    class Workspace:
+        base_commit = commit
+        def __init__(self): self.directory = directory / 'worktree-record'
+        def create_workspace(self): return self.directory
+    class FailedVerifier:
+        def baseline(self, task, workspace, execution_id):
+            return {'status':'failed', 'reason':'Docker unavailable', 'results':[]}
+    monkeypatch.setattr(s, 'investigate_finding', lambda uid, body: {'base_commit':commit, 'source_sha256':'c' * 64})
+    monkeypatch.setattr(s, 'RepairWorkspace', lambda *args, **kwargs: Workspace())
+    monkeypatch.setattr(s.FreeTierDemoBudget, 'from_environment', lambda path: object())
+    monkeypatch.setattr(s, 'OmegaProposalTransport', lambda *args, **kwargs: object())
+    monkeypatch.setattr(s, 'TirionProposalExecutor', lambda transport: object())
+    monkeypatch.setattr(s, 'DockerPatchVerifier', lambda files, reviewer: FailedVerifier())
+    s.run_real_repair(uid)
+    snapshot = s.real_snapshot(uid)
+    assert snapshot['job']['state'] == 'failed'
+    assert snapshot['job']['verification_evidence']['baseline']['status'] == 'failed'
+    assert any(event['event'] == 'verification_baseline' for event in snapshot['events'])
+    assert snapshot['job']['attempts'] == 1 and not snapshot['active']
+    assert s.real_snapshot(uid)['job']['attempts'] == 1
+
+
+def test_real_repair_rejects_stale_planned_commit(monkeypatch):
+    for key in ('NIGHTOPS_REAL_REPAIR_ENABLED', 'NIGHTOPS_DOCKER_VERIFICATION',
+                'NIGHTOPS_FREE_TIER_ONLY', 'NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED'):
+        monkeypatch.setenv(key, '1')
+    monkeypatch.setenv('GROQ_API_KEY', 'test-secret')
+    monkeypatch.setattr(s, 'planned_repair', lambda body: object())
+    monkeypatch.setattr(s, 'get', lambda uid: {'free_tier_plan':{'issue_ids':['issue'], 'base_commit':'a' * 40}})
+    monkeypatch.setattr(s, 'investigate_finding', lambda uid, body: {'base_commit':'b' * 40})
+    with pytest.raises(s.HTTPException) as error:
+        s.start_real_repair(s.RealRepairStart(run_id='a' * 32, issue_id='issue'))
+    assert error.value.status_code == 409 and 'revision changed' in error.value.detail
+
+
 def test_permissions_and_stale_diff(tmp_path):
     f=tmp_path/"index.ts"
     f.write_bytes(b"import {A,B} from './m'\n")
@@ -447,6 +740,7 @@ def test_morning_reports_use_persisted_evidence():
     assert "disabled" in report["execution"]
     markdown = asyncio.run(s.artifact(uid, "report")).body.decode()
     assert "issue-1" in markdown and "## Costs" in markdown
+    assert "## Repair lifecycle" in markdown
     assert "Compiler checks only" not in markdown
 
 

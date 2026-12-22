@@ -28,6 +28,8 @@ MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _ALLOWED_SUFFIXES = {'.py', '.js', '.mjs', '.cjs', '.json', '.html', '.css', '.txt', '.toml', '.ini', '.cfg'}
 _FORBIDDEN = {'node_modules', '.git', '.env', 'credentials', 'credential', 'secrets', 'secret', '__pycache__'}
 _SUMMARY = re.compile(r'(?<!\d)(\d+) (passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings)\b')
+_FIXTURE_CASES = ('bool_true', 'bool_false', 'none', 'zero', 'one', 'two', 'empty_string', 'nonempty_string')
+_SAFE_SUMMARY = re.compile(r'\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings)(?:, \d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings))*(?:; failed fixture cases: (?:bool_true|bool_false|none|zero|one|two|empty_string|nonempty_string)(?:, (?:bool_true|bool_false|none|zero|one|two|empty_string|nonempty_string))*)?')
 
 
 class SnapshotError(ValueError):
@@ -129,7 +131,17 @@ def _sanitized_output(data):
     if not lines:
         return 'Test output withheld; no pytest summary captured.'
     counts = _SUMMARY.findall(lines[-1])
-    return ', '.join(f'{number} {kind}' for number, kind in counts) or 'Test output withheld.'
+    summary = ', '.join(f'{number} {kind}' for number, kind in counts) or 'Test output withheld.'
+    # Only server-owned fixture case names are released; all arbitrary pytest
+    # messages, values, paths and source snippets remain withheld.
+    failed = set(re.findall(r'(?m)^FAILED backend/test_core\.py::test_eligible\[([a-z_]+)\](?:\s|$)', text))
+    cases = [case for case in _FIXTURE_CASES if case in failed]
+    return summary + ('; failed fixture cases: ' + ', '.join(cases) if cases else '')
+
+
+def correction_summary(value):
+    """Accept only the runner's bounded, non-secret summary vocabulary."""
+    return value if isinstance(value, str) and len(value) <= 1024 and _SAFE_SUMMARY.fullmatch(value) else ''
 
 
 def _write_node_launcher(directory):
@@ -197,6 +209,11 @@ class DockerTestRunner:
             return None
         identity = result.stdout.decode('ascii', errors='replace').strip()
         return identity if result.returncode == 0 and re.fullmatch(r'sha256:[0-9a-f]{64}', identity) else None
+
+    def snapshot_digest(self, repository, files):
+        """Recompute the exact trusted input snapshot without running tests."""
+        with tempfile.TemporaryDirectory(prefix='nightops-resume-snapshot-') as directory:
+            return build_snapshot(repository, files, directory)
 
     def run(self, command_id, repository, files, *, timeout=120, image_id=None, cancellation_event=None):
         if image_id is not None and (not isinstance(image_id, str) or not re.fullmatch(r'sha256:[0-9a-f]{64}', image_id)):

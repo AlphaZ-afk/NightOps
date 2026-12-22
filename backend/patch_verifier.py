@@ -196,6 +196,37 @@ class DockerPatchVerifier:
         value['provider'] = 'docker'
         return value
 
+    def validate_review_inputs(self, task, workspace, execution_id, patch, previous):
+        """Revalidate every Docker input without executing a test or reviewer."""
+        if not isinstance(previous, dict) or not baseline_satisfied(previous.get('baseline'), task, workspace.base_commit, execution_id):
+            raise ValueError('Invalid baseline evidence')
+        baseline = previous['baseline']
+        rows = previous.get('results')
+        image = baseline.get('image_id')
+        digest = hashlib.sha256(patch).hexdigest()
+        changes = workspace.inspect_changes()
+        if (previous.get('provider') != 'docker' or previous.get('status') != 'passed'
+                or previous.get('base_commit') != workspace.base_commit
+                or previous.get('execution_id') != execution_id or previous.get('patch_digest') != digest
+                or previous.get('criteria') != list(checks(task)) or tuple(checks(task)) != ('backend_pytest',)
+                or not isinstance(rows, list) or len(rows) != 1 or rows[0].get('criterion') != 'backend_pytest'
+                or not _docker_passed(rows[0], image)
+                or rows[0]['snapshot_digest'] == baseline['snapshot_digest']
+                or _passed_count(rows[0]) < _passed_count(baseline['results'][0])
+                or not changes or any(name not in task.permitted_paths or name not in self.files for name in changes)):
+            raise ValueError('Invalid post-repair evidence')
+        workspace.validate_patch(patch)
+        if (self.runner.image_identity() != image
+                or self.runner.snapshot_digest(workspace.path, self.files) != rows[0]['snapshot_digest']):
+            raise ValueError('Verification inputs changed')
+
+    def resume_review(self, task, workspace, execution_id, patch, previous):
+        """Collect only the missing independent review, never tests or reanalysis."""
+        if self.reviewer is None:
+            return {}
+        return {'review': self.reviewer(task, workspace, execution_id, patch,
+                                        previous['baseline'], previous['results'][0])}
+
     def resume(self, task, workspace, execution_id, patch, previous):
         """Collect only missing external evidence; never run tests or coding work."""
         updates = {}

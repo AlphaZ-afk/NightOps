@@ -20,6 +20,27 @@ except ImportError:
 DEFAULT_MODEL = 'groq:openai/gpt-oss-20b'
 MAX_INPUT_BYTES = 16000
 MAX_OUTPUT_BYTES = 8192
+DIAGNOSTIC_CATEGORIES = frozenset({'network_connectivity_failure', 'authentication_failure',
+    'rate_limited', 'quota_exhausted', 'model_unavailable', 'missing_usage_information',
+    'invalid_response', 'output_token_exhaustion', 'subprocess_timeout', 'provider_timeout',
+    'usage_limit_exceeded', 'local_quota_exhausted', 'budget_unavailable', 'cancelled', 'no_change_proposal', 'unavailable'})
+
+
+def diagnostic_category(value):
+    return value if isinstance(value, str) and value in DIAGNOSTIC_CATEGORIES else 'unavailable'
+
+
+def valid_usage(usage):
+    if (not isinstance(usage, dict) or not {'inputTokens', 'outputTokens'} <= set(usage)
+            or set(usage) - {'inputTokens', 'outputTokens', 'reasoningTokens', 'totalTokens'}
+            or any(type(value) is not int or not 0 <= value <= 10000000 for value in usage.values())):
+        return False
+    total = usage['inputTokens'] + usage['outputTokens'] + usage.get('reasoningTokens', 0)
+    return 'totalTokens' not in usage or usage['totalTokens'] == total
+
+
+def usage_total(usage):
+    return usage['inputTokens'] + usage['outputTokens'] + usage.get('reasoningTokens', 0)
 SENSITIVE = re.compile(r'(?i)(?:bearer\s+\S{8,}|(?:password|secret|token|api[_-]?key)\s*[:=]\s*[\'\"]?[^\s\'\",]{8,}|-----BEGIN [^-]*PRIVATE KEY-----)')
 
 
@@ -115,22 +136,32 @@ class OmegaReviewer:
                    call_tokens=int(os.getenv('NIGHTOPS_REVIEW_CALL_TOKENS', '4096')),
                    timeout=int(os.getenv('NIGHTOPS_REVIEW_TIMEOUT_SECONDS', '90')))
 
-    def _reserve(self):
+    def _reserve(self, *, preserve_review=False):
         day = datetime.now(timezone.utc).date().isoformat()
         with closing(sqlite3.connect(self.database, timeout=30, isolation_level=None)) as db, db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('INSERT OR IGNORE INTO reviewer_budget VALUES (?, 0, 0, 0, 0, 0)', (day,))
             changed = db.execute('UPDATE reviewer_budget SET requests=requests+1, reserved_tokens=reserved_tokens+? WHERE day=? AND requests<? AND reserved_tokens+?<=?',
-                                 (self.call_tokens, day, self.max_requests, self.call_tokens, self.daily_tokens)).rowcount
+                                 (self.call_tokens, day, self.max_requests - int(preserve_review),
+                                  self.call_tokens * (1 + int(preserve_review)), self.daily_tokens)).rowcount
             db.commit()
         return day if changed else None
 
     def _record(self, day, usage):
-        valid = (isinstance(usage, dict) and set(usage) == {'inputTokens', 'outputTokens'}
-                 and all(type(usage[k]) is int and 0 <= usage[k] <= 10000000 for k in usage))
-        with closing(sqlite3.connect(self.database)) as db, db:
-            db.execute('UPDATE reviewer_budget SET input_tokens=input_tokens+?, output_tokens=output_tokens+?, unknown_usage=unknown_usage+? WHERE day=?',
-                       (usage['inputTokens'] if valid else 0, usage['outputTokens'] if valid else 0, 0 if valid else 1, day))
+        valid = valid_usage(usage)
+        with closing(sqlite3.connect(self.database)) as db:
+            if valid and 'reasoningTokens' in usage:
+                # A separate sidecar avoids migrating existing budget databases.
+                db.execute('ATTACH DATABASE ? AS reasoning_usage', (self.database + '.reasoning.sqlite',))
+                db.execute('CREATE TABLE IF NOT EXISTS reasoning_usage.daily_reasoning (day TEXT PRIMARY KEY, tokens INTEGER NOT NULL, calls INTEGER NOT NULL)')
+            with db:
+                db.execute('UPDATE reviewer_budget SET input_tokens=input_tokens+?, output_tokens=output_tokens+?, unknown_usage=unknown_usage+? WHERE day=?',
+                           (usage['inputTokens'] if valid else 0,
+                            usage['outputTokens'] + usage.get('reasoningTokens', 0) if valid else 0,
+                            0 if valid else 1, day))
+                if valid and 'reasoningTokens' in usage:
+                    db.execute('INSERT INTO reasoning_usage.daily_reasoning VALUES (?, ?, 1) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens, calls=calls+1',
+                               (day, usage['reasoningTokens']))
         return usage if valid else None
 
     def _invoke(self, request):
@@ -141,15 +172,26 @@ class OmegaReviewer:
         env.update(OMEGA_TELEMETRY='0', DO_NOT_TRACK='1', OTEL_SDK_DISABLED='true',
                    OMEGA_NO_UPDATE_CHECK='1', OMEGA_TRACE_EXPORT_MODE='off')
         if not env.get('GROQ_API_KEY'):
-            return {'error': 'unavailable'}
+            return {'error': 'authentication_failure'}
         try:
             process = subprocess.run(['node', str(Path(__file__).with_name('omega_reviewer.mjs'))],
                                      input=json.dumps(request).encode(), stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, timeout=self.timeout, env=env, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired:
+            return {'error': 'subprocess_timeout'}
+        except OSError:
             return {'error': 'unavailable'}
         if process.returncode:
-            return {'error': 'rate_limited' if process.stderr.strip() == b'RATE_LIMIT' else 'unavailable'}
+            markers = process.stderr.splitlines()
+            if b'RATE_LIMIT' in markers:
+                return {'error': 'rate_limited'}
+            if b'QUOTA_EXHAUSTED' in markers:
+                return {'error': 'quota_exhausted'}
+            prefix = b'NIGHTOPS_DIAGNOSTIC:'
+            for marker in markers:
+                if marker.startswith(prefix):
+                    return {'error': diagnostic_category(marker[len(prefix):].decode('ascii', errors='replace'))}
+            return {'error': 'unavailable'}
         if len(process.stdout) > MAX_OUTPUT_BYTES:
             return {'error': 'invalid_response'}
         try:
@@ -160,8 +202,11 @@ class OmegaReviewer:
     def __call__(self, task, workspace, execution_id, patch, baseline, result):
         digest = hashlib.sha256(patch).hexdigest()
         bound = {'base_commit': workspace.base_commit, 'execution_id': execution_id, 'patch_digest': digest}
-        def pending(reason):
-            return {'status': 'not_executed', **bound, 'reason': reason}
+        def pending(reason, category=None):
+            value = {'status': 'not_executed', **bound, 'reason': reason}
+            if category is not None:
+                value['diagnostic_category'] = diagnostic_category(category)
+            return value
         try:
             workspace.validate_patch(patch)
             issue = _decode(task.sonar_issue_json)
@@ -189,21 +234,37 @@ class OmegaReviewer:
         try:
             try:
                 response = self.invoke({'model': self.model, 'input': text, 'maxTokens': self.call_tokens, 'timeoutMs': self.timeout * 1000})
+            except subprocess.TimeoutExpired:
+                response = {'error': 'subprocess_timeout'}
             except Exception:
                 response = {'error': 'unavailable'}
             if not isinstance(response, dict):
                 response = {'error': 'invalid_response'}
+            provider_error = diagnostic_category(response['error']) if response.get('error') else None
+            note_error = getattr(self, 'note_provider_error', None)
+            if note_error is not None and provider_error:
+                note_error(provider_error)
             usage = self._record(day, response.get('usage'))
-            if response.get('error'):
-                return pending('rate limited' if response['error'] == 'rate_limited' else 'review provider unavailable')
+            if provider_error:
+                reason = {'rate_limited': 'rate limited', 'quota_exhausted': 'provider quota exhausted'}
+                return pending(reason.get(provider_error, 'review provider unavailable'), provider_error)
             raw = response.get('raw')
             if not isinstance(raw, str) or len(raw.encode('utf-8')) > 4096:
-                return pending('invalid review response')
-            review = _verdict(_decode(raw))
+                return pending('invalid review response', 'invalid_response')
+            try:
+                review = _verdict(_decode(raw))
+            except (ValueError, TypeError, RecursionError):
+                return pending('invalid review response', 'invalid_response')
+            if getattr(self, 'strict_usage', False) and usage is None:
+                category = 'usage_limit_exceeded' if valid_usage(response.get('usage')) else 'missing_usage_information'
+                return pending('provider usage unavailable or exceeds limit', category)
             workspace.validate_patch(patch)
             if hashlib.sha256(workspace.generate_patch()).hexdigest() != digest:
                 return pending('patch changed during review')
-            return {'status': 'passed' if review['verdict'] == 'PASS' else 'failed', **bound,
-                    'provider': 'omega', 'model': self.model, 'usage': usage, **review}
+            value = {'status': 'passed' if review['verdict'] == 'PASS' else 'failed', **bound,
+                     'provider': 'omega', 'model': self.model, 'usage': usage, **review}
+            if usage is None:
+                value['diagnostic_category'] = 'missing_usage_information'
+            return value
         except Exception:
             return pending('review unavailable or invalid')

@@ -13,14 +13,70 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
+import time
 import uuid
+from functools import wraps
 from datetime import datetime, timezone
+
+try:
+    from .windows_execution import private_execution_directory, validate_execution_directory
+except ImportError:
+    from windows_execution import private_execution_directory, validate_execution_directory
 
 
 class WorkspaceError(RuntimeError):
-    """Workspace creation, validation, or cleanup failed closed."""
+    """Sanitized failure; messages never contain raw OS or Git output."""
+    def __init__(self, message, *, stage='workspace', category='validation_failed', operation=None):
+        super().__init__(message)
+        self.stage, self.category, self.operation, self.context_stage = stage, category, operation, None
+
+
+def _os_category(exc):
+    if getattr(exc, 'winerror', None) in (32, 33):
+        return 'sharing_violation'
+    if getattr(exc, 'winerror', None) == 206 or exc.errno == errno.ENAMETOOLONG:
+        return 'path_too_long'
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return 'permission_denied'
+    if exc.errno == errno.ENOSPC:
+        return 'disk_full'
+    return 'filesystem_error'
+
+
+def _stage(stage):
+    def decorate(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except WorkspaceError as exc:
+                if exc.stage == 'workspace':
+                    exc.stage = stage
+                elif exc.context_stage is None and exc.stage != stage:
+                    exc.context_stage = stage
+                raise
+            except OSError as exc:
+                raise WorkspaceError('Workspace filesystem operation failed', stage=stage,
+                                     category=_os_category(exc)) from None
+        return wrapped
+    return decorate
+
+
+def _replace_with_retry(source, destination, *, before_retry=None):
+    """Retry only explicit Windows sharing/lock violations, never generic access denied."""
+    for attempt in range(3):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in (32, 33) or attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+            if before_retry is not None:
+                before_retry()
 
 
 SOURCE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".css", ".html", ".md"}
@@ -37,8 +93,12 @@ def _git_failure_category(stderr: bytes) -> str:
     """Classify known failures without exposing Git output, paths or credentials."""
     text = stderr.lower()
     if any(marker in text for marker in (b"filename too long", b"file name too long",
-                                         b"path too long", b"path name too long")):
+                                         b"path too long", b"path name too long", b"'$git_dir' too big")):
         return "path_too_long"
+    if b'ntcreatedirectoryobject' in text and b'0xc0000022' in text:
+        return 'process_isolation_denied'
+    if b'sharing violation' in text or b'being used by another process' in text:
+        return 'reported_sharing_violation'
     if b"permission denied" in text or b"access is denied" in text:
         return "permission_denied"
     return "other"
@@ -47,29 +107,90 @@ def _git_failure_category(stderr: bytes) -> str:
 def _git(directory: Path, *args: str, input_bytes: bytes | None = None) -> bytes:
     env = os.environ.copy()
     for name in list(env):
-        if name.startswith("GIT_"):
+        if name.upper().startswith("GIT_") or re.search(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)", name, re.I):
             env.pop(name)
-    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_NO_LAZY_FETCH="1")
     try:
         result = subprocess.run(
             ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
+             "-c", "core.longpaths=true",
              "-C", str(directory), *args], input=input_bytes, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, timeout=60, check=False, env=env,
         )
     except subprocess.TimeoutExpired:
-        raise WorkspaceError("Git operation timed out") from None
+        raise WorkspaceError("Git operation timed out", stage='git_operation', category='timeout', operation=args[0] if args else None) from None
     except OSError as exc:
         category = "path_too_long" if getattr(exc, "winerror", None) == 206 or exc.errno == errno.ENAMETOOLONG else "os_error"
-        raise WorkspaceError("Git could not start: " + category) from None
+        raise WorkspaceError("Git could not start: " + category, stage='git_operation', category=category, operation=args[0] if args else None) from None
     if result.returncode:
         # Do not include stderr or argument values: either can contain secrets.
-        operation = args[0] if args and args[0] in {"worktree", "rev-parse", "diff", "ls-files", "ls-tree", "apply"} else "other"
+        operation = args[0] if args and args[0] in {"clone", "worktree", "rev-parse", "diff", "ls-files", "ls-tree", "apply"} else "other"
         longest_arg = max((len(arg) for arg in args), default=0)
         raise WorkspaceError(
             f"Git {operation} failed (exit={result.returncode}, category={_git_failure_category(result.stderr)}, "
-            f"cwd_chars={len(str(directory))}, longest_arg_chars={longest_arg})"
+            f"cwd_chars={len(str(directory))}, longest_arg_chars={longest_arg})",
+            stage='git_operation', category=_git_failure_category(result.stderr), operation=operation
         )
     return result.stdout
+
+
+def _validate_local_object_store(repo: Path, *, private=False) -> None:
+    """Reject redirects, alternates, and non-independent local clone objects."""
+    def checked(path, directory):
+        info = path.lstat()
+        reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)
+        if reparse or stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+            raise WorkspaceError('Unsafe repository object storage')
+        return info
+    try:
+        checked(repo, True)
+        git_dir = repo / '.git'
+        checked(git_dir, True)  # Gitfiles and redirected common directories are not supported.
+        common = git_dir / 'commondir'
+        if common.exists() or common.is_symlink():
+            raise WorkspaceError('Repository common directory redirects are not permitted')
+        objects = git_dir / 'objects'
+        checked(objects, True)
+        if objects.resolve(strict=True) != objects or git_dir.resolve(strict=True) != git_dir:
+            raise WorkspaceError('Unsafe repository object storage')
+        pending = [objects]
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    info = entry.stat(follow_symlinks=False)
+                    if (stat.S_ISLNK(info.st_mode) or
+                            getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
+                        raise WorkspaceError('Unsafe repository object storage')
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                    elif not stat.S_ISREG(info.st_mode):
+                        raise WorkspaceError('Unsafe repository object storage')
+                    elif (path.parent.name == 'info' and path.name in ('alternates', 'http-alternates')) or path.suffix == '.promisor':
+                        raise WorkspaceError('Repository object alternates are not permitted')
+                    elif private:
+                        # Windows DirEntry.stat may report an unavailable link count
+                        # (zero); request fresh filesystem metadata instead.
+                        current = os.stat(path, follow_symlinks=False)
+                        if (not stat.S_ISREG(current.st_mode) or
+                                getattr(current, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
+                            raise WorkspaceError('Unsafe repository object storage')
+                        if getattr(current, 'st_nlink', None) != 1:
+                            raise WorkspaceError('Execution repository object is not independent')
+    except OSError as exc:
+        raise WorkspaceError('Repository object storage unavailable', stage='workspace_preparation',
+                             category=_os_category(exc)) from None
+
+
+def _clone_private_repository(source: Path, destination: Path, base_commit: str) -> None:
+    _validate_local_object_store(source)
+    _git(source, 'clone', '--local', '--no-hardlinks', '--no-checkout', '--', str(source), str(destination))
+    _validate_local_object_store(source)
+    _validate_local_object_store(destination, private=True)
+    if _git(destination, 'rev-parse', '--verify', base_commit + '^{commit}').strip().decode('ascii') != base_commit:
+        raise WorkspaceError('Base commit unavailable in execution repository')
 
 
 def _relative_path(value: str) -> str:
@@ -88,7 +209,13 @@ class RepairWorkspace:
 
     def __init__(self, repository: str | Path, base_commit: str, allowed_paths: list[str],
                  *, parent: str | Path | None = None, max_patch_bytes: int = 262144):
-        repo = Path(repository).resolve(strict=True)
+        supplied_repo = Path(repository)
+        if os.name == 'nt':
+            info = supplied_repo.lstat()
+            if (stat.S_ISLNK(info.st_mode) or
+                    getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400)):
+                raise WorkspaceError('Repository mapping cannot be a link')
+        repo = supplied_repo.resolve(strict=True)
         if not repo.is_dir() or Path(os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))).resolve() != repo:
             raise WorkspaceError("Repository must be a Git working-tree root")
         if not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_commit):
@@ -101,6 +228,8 @@ class RepairWorkspace:
         if type(max_patch_bytes) is not int or not 0 < max_patch_bytes <= 10_000_000:
             raise WorkspaceError("Invalid patch size limit")
         self.repo, self.base_commit = repo, base_commit
+        self.git_repo = repo
+        self.mirrored = False
         self.max_patch_bytes = max_patch_bytes
         self.parent = Path(parent or tempfile.gettempdir()).resolve(strict=True)
         if not self.parent.is_dir() or self.parent == repo or self.parent.is_relative_to(repo):
@@ -111,25 +240,54 @@ class RepairWorkspace:
         self.events: list[dict] = []
         self.patch_digest: str | None = None
 
+    @_stage('checkpoint_persistence')
     def _save(self, event: str) -> None:
-        self.events.append({"at": datetime.now(timezone.utc).isoformat(), "event": event})
+        events = [*self.events, {"at": datetime.now(timezone.utc).isoformat(), "event": event}]
         state = {"version": 1, "id": self.identity, "repository": str(self.repo),
                  "base_commit": self.base_commit, "allowed_paths": list(self.allowed_paths),
                  "max_patch_bytes": self.max_patch_bytes, "patch_digest": self.patch_digest,
-                 "events": self.events}
-        tmp = self.directory / "state.tmp"
-        if tmp.is_symlink() or (self.directory / "state.json").is_symlink():
-            raise WorkspaceError("Workspace state path was replaced")
-        tmp.write_text(json.dumps(state), encoding="utf-8")
-        os.replace(tmp, self.directory / "state.json")
+                 "requested_parent": str(self.parent), "mirrored": self.mirrored,
+                 "events": events}
+        destination = self.directory / 'state.json'
+        tmp = self.directory / ('state-' + uuid.uuid4().hex + '.tmp')
+        if tmp.is_symlink() or destination.is_symlink():
+            raise WorkspaceError('Workspace state path was replaced')
+        previous = destination.read_bytes() if destination.exists() else None
+        payload = json.dumps(state).encode('utf-8')
+        try:
+            with tmp.open('xb') as stream:
+                stream.write(payload)
+            def recheck():
+                if (tmp.is_symlink() or destination.is_symlink() or not tmp.is_file()
+                        or tmp.read_bytes() != payload
+                        or (destination.read_bytes() if destination.exists() else None) != previous):
+                    raise WorkspaceError('Workspace state changed concurrently')
+            recheck()
+            _replace_with_retry(tmp, destination, before_retry=recheck)
+            self.events = events
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def create_workspace(self) -> Path:
         if self.directory is not None:
             raise WorkspaceError("Workspace already initialized")
-        self.directory = Path(tempfile.mkdtemp(prefix="nightops-repair-", dir=self.parent)).resolve()
+        if os.name == 'nt':
+            # Git for Windows can reject a long $GIT_DIR even with core.longpaths.
+            # A private local clone keeps both the Git directory and worktree short;
+            # the original checkout remains the authoritative repository identity.
+            self.directory = private_execution_directory('nightops-repair-')
+            self.git_repo = self.directory / 'repo'
+            self.mirrored = True
+            self._save('creating')
+            _clone_private_repository(self.repo, self.git_repo, self.base_commit)
+        else:
+            self.directory = Path(tempfile.mkdtemp(prefix="nightops-repair-", dir=self.parent)).resolve()
+            self._save('creating')
         self.path = self.directory / "worktree"
-        self._save("creating")
-        _git(self.repo, "worktree", "add", "--detach", "--", str(self.path), self.base_commit)
+        _git(self.git_repo, "worktree", "add", "--detach", "--", str(self.path), self.base_commit)
         self._assert_workspace()
         self._save("created")
         return self.path
@@ -141,9 +299,22 @@ class RepairWorkspace:
             raise WorkspaceError("Workspace path changed")
         if not self.path.is_dir():
             raise WorkspaceError("Workspace missing")
+        if self.mirrored:
+            try:
+                validate_execution_directory(self.directory, 'nightops-repair-')
+            except (ValueError, OSError) as exc:
+                raise WorkspaceError('Execution directory mapping invalid') from exc
+            if (self.git_repo != self.directory / 'repo' or self.git_repo.is_symlink()
+                    or (self.git_repo / '.git').is_symlink()
+                    or not (self.git_repo / '.git').is_dir()
+                    or self.git_repo.resolve(strict=True) != self.git_repo):
+                raise WorkspaceError('Execution repository unavailable or replaced')
+            _validate_local_object_store(self.git_repo, private=True)
+            if _git(self.git_repo, 'rev-parse', '--verify', self.base_commit + '^{commit}').strip().decode('ascii') != self.base_commit:
+                raise WorkspaceError('Execution repository base changed')
         if _git(self.path, "rev-parse", "--verify", "HEAD").strip().decode("ascii") != self.base_commit:
             raise WorkspaceError("Workspace HEAD changed")
-        registered = _git(self.repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
+        registered = _git(self.git_repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
         expected = self.path.resolve(strict=True)
         matches = False
         for field in registered:
@@ -175,8 +346,16 @@ class RepairWorkspace:
             state = json.loads(state_file.read_text(encoding="utf-8"))
             if state["version"] != 1 or Path(state["repository"]).resolve() != Path(repository).resolve(strict=True):
                 raise ValueError("repository mismatch")
+            mirrored = state.get('mirrored', False)
+            if type(mirrored) is not bool:
+                raise ValueError('invalid execution mapping')
+            if mirrored:
+                validate_execution_directory(directory, 'nightops-repair-')
+            parent = state.get('requested_parent', str(directory.parent))
             obj = cls(repository, state["base_commit"], state["allowed_paths"],
-                      parent=directory.parent, max_patch_bytes=state["max_patch_bytes"])
+                      parent=parent, max_patch_bytes=state["max_patch_bytes"])
+            obj.mirrored = mirrored
+            obj.git_repo = directory / 'repo' if mirrored else obj.repo
             if not re.fullmatch(r"[0-9a-f]{32}", state["id"]) or not isinstance(state["events"], list):
                 raise ValueError("invalid state")
             obj.identity, obj.events = state["id"], state["events"]
@@ -218,6 +397,26 @@ class RepairWorkspace:
             raise WorkspaceError('Proposal source must be UTF-8') from None
         return text, hashlib.sha256(content).hexdigest()
 
+    def baseline_source(self, name: str) -> tuple[str, str]:
+        """Read bounded, authorized source from the immutable base commit."""
+        self.proposal_source(name)  # Revalidate workspace, path, and tracked regular file.
+        name = _relative_path(name)
+        spec = self.base_commit + ':' + name
+        try:
+            size = int(_git(self.path, 'cat-file', '-s', spec).strip())
+        except ValueError:
+            raise WorkspaceError('Invalid baseline source size') from None
+        if size < 0 or size > min(self.max_patch_bytes, 32768):
+            raise WorkspaceError('Baseline source is too large')
+        content = _git(self.path, 'cat-file', 'blob', spec)
+        if len(content) != size or b'\0' in content or SECRET_PATTERN.search(content):
+            raise WorkspaceError('Baseline source is unsafe')
+        try:
+            return content.decode('utf-8'), hashlib.sha256(content).hexdigest()
+        except UnicodeDecodeError:
+            raise WorkspaceError('Baseline source must be UTF-8') from None
+
+    @_stage('worktree_modification')
     def apply_proposal(self, name: str, original: str, replacement: str, source_digest: str) -> str:
         """Apply one validated exact replacement without writing the original checkout."""
         if (not isinstance(original, str) or not original or not isinstance(replacement, str)
@@ -243,12 +442,21 @@ class RepairWorkspace:
             _, current_digest = self.proposal_source(name)
             if current_digest != source_digest:
                 raise WorkspaceError('Proposal source changed')
-            os.replace(temporary, target)
+            def recheck():
+                if temporary.is_symlink() or not temporary.is_file() or temporary.read_bytes() != updated:
+                    raise WorkspaceError('Replacement temporary file changed')
+                if self.proposal_source(name)[1] != source_digest:
+                    raise WorkspaceError('Proposal source changed')
+            recheck()
+            _replace_with_retry(temporary, target, before_retry=recheck)
             temporary = None
             return self.validate_patch(self.generate_patch())
         finally:
             if temporary is not None:
-                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def inspect_changes(self) -> list[str]:
         self._assert_workspace()
@@ -294,6 +502,7 @@ class RepairWorkspace:
         self._save("changes_inspected")
         return paths
 
+    @_stage('patch_generation')
     def generate_patch(self) -> bytes:
         self.inspect_changes()
         patch = _git(self.path, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
@@ -306,6 +515,7 @@ class RepairWorkspace:
         self._save("patch_generated")
         return patch
 
+    @_stage('patch_validation')
     def validate_patch(self, patch: bytes) -> str:
         if not isinstance(patch, bytes) or not patch or len(patch) > self.max_patch_bytes:
             raise WorkspaceError("Invalid patch")
@@ -319,7 +529,7 @@ class RepairWorkspace:
     def cleanup_workspace(self) -> None:
         self._assert_workspace()
         self._save("cleanup_started")
-        _git(self.repo, "worktree", "remove", "--force", "--", str(self.path))
+        _git(self.git_repo, "worktree", "remove", "--force", "--", str(self.path))
         self._save("removed")
         # Keep the small state record as durable lifecycle evidence.
         self.path = None

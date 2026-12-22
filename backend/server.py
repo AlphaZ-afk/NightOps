@@ -1,8 +1,8 @@
 """Single-worker, local Night Shift API. Never executes checkout scripts."""
-import asyncio, difflib, hashlib, json, math, os, re, sqlite3, time, uuid
+import asyncio, difflib, hashlib, json, math, os, re, sqlite3, time, uuid, threading
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -11,9 +11,16 @@ from pydantic import BaseModel, StrictStr
 from sonar_client import SonarClient
 from worker_orchestrator import WorkerOrchestrator, StateConflict as WorkerStateConflict
 from tirion_worker import RepairTask, WorkerDisabledError
-from repair_workspace import RepairWorkspace, WorkspaceError
+from repair_workspace import RepairWorkspace, WorkspaceError, _git as workspace_git
 from patch_verifier import DockerPatchVerifier
 from omega_reviewer import OmegaReviewer
+from repair_reports import render_morning_report
+from windows_execution import filesystem_path
+from real_planner import plan_findings, PlanningUnavailable
+from repair_demo import FreeTierDemoBudget, write_json
+from tirion_proposal import TirionProposalExecutor
+from omega_proposal import OmegaProposalTransport
+from omega_reviewer import _check_values
 
 BASE = Path(__file__).resolve().parent
 ROOT = Path(os.getenv("NIGHTOPS_ROOT", BASE.parent / "app")).resolve(strict=True)
@@ -117,6 +124,8 @@ def worker_env(j):
     allowed = {"PATH","SYSTEMROOT","WINDIR","TEMP","TMP","HOME","USERPROFILE","LOCALAPPDATA","APPDATA"}
     if j["mode"]=="live" and j["phase"] in {"analysis","triage","review"}:
         allowed.update({"OMEGA_MODEL"} | PROVIDER_ENV)
+        if MODEL.startswith("groq:") and os.getenv("NIGHTOPS_REVIEW_INHERIT_PROXY") == "1":
+            allowed.update({"HTTPS_PROXY", "NODE_USE_ENV_PROXY", "NO_PROXY"})
     env={k:v for k,v in os.environ.items() if k.upper() in allowed}
     env.update(OMEGA_TELEMETRY="0",DO_NOT_TRACK="1",OTEL_SDK_DISABLED="true",OMEGA_NO_UPDATE_CHECK="1",OMEGA_TRACE_EXPORT_MODE="off")
     return env
@@ -393,26 +402,11 @@ async def listing():
 
 def morning_report(j):
     """Describe persisted evidence only; planning is not a verified repair."""
-    repair_jobs = [repair_public(job) for job in repair_orchestrator().list_jobs()
-                   if job.get('run_id') == j['id']]
-    return {
-        "run_id": j["id"], "phase": j["phase"], "source": j.get("source", "compiler"),
-        "findings": j.get("scan", {}).get("candidates", []),
-        "proposed_fixes": j.get("tasks", []),
-        "verification": j.get("verification"), "quality_gate": j.get("quality_gate"),
-        "repair_verification": repair_jobs,
-        "pending_repair_checks": [{'job_id': job['id'], 'state': job['state']}
-                                  for job in repair_jobs
-                                  if job.get('state') in ('awaiting_review', 'awaiting_reanalysis')],
-        "repair_failures": [{'job_id': job['id'], 'state': job['state']}
-                            for job in repair_jobs if job.get('state') == 'failed'],
-        "failures": [e for e in j.get("events", []) if e.get("type") == "error"],
-        "costs": {"reserved_usd": j.get("cost_reserved_usd", 0), "usage": j.get("usage", {})},
-        "pending_approvals": ([{"digest": j.get("digest"), "kind": "patch"}]
-                              if j["phase"] == "approval" and j.get("diff") else []),
-        "events": j.get("events", []),
-        "execution": "Live repository repair disabled: sandbox isolation and Tirion CLI capabilities have not been verified.",
-    }
+    orchestrator = repair_orchestrator()
+    repair_jobs = [repair_public(job) for job in orchestrator.list_jobs() if job.get('run_id') == j['id']]
+    events = getattr(orchestrator, 'events', None)
+    histories = {job['id']: events(job['id']) for job in repair_jobs} if callable(events) else None
+    return render_morning_report(j, repair_jobs, repair_events=histories)
 
 
 def public(j):
@@ -505,7 +499,8 @@ async def artifact(uid:str,artifact:str):
         # JSON fenced blocks preserve actual structured evidence rather than inferred results.
         sections = ["# NightOps morning report", "Run: " + j["id"], "Phase: " + j["phase"], report["execution"]]
         for title, key in (("Findings", "findings"), ("Proposed fixes", "proposed_fixes"),
-                           ("Verification", "verification"), ("Repair verification", "repair_verification"), ("Quality gate", "quality_gate"),
+                           ("Verification", "verification"), ("Repair verification", "repair_verification"),
+                           ("Repair lifecycle", "repair_lifecycle"), ("Quality gate", "quality_gate"),
                            ("Pending repair checks", "pending_repair_checks"), ("Repair failures", "repair_failures"),
                            ("Failures", "failures"), ("Costs", "costs"),
                            ("Pending approvals", "pending_approvals"), ("Events", "events")):
@@ -529,8 +524,161 @@ def repair_orchestrator():
                               workspace_recover=lambda directory: RepairWorkspace.recover(directory, BASE.parent))
 
 
+# Demo runs have their own store; existing runtime databases are not reused or migrated.
+DEMO_ACTIVE = set()
+DEMO_LOCK = threading.Lock()
+
+
+def demo_root():
+    root = filesystem_path(STORE / 'workspace-demos')
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def readonly_sqlite_uri(path):
+    """Build a read-only URI from a resolved local file, including Windows drives."""
+    resolved = Path(path).resolve(strict=True)
+    if os.name == 'nt':
+        value = str(resolved)
+        if value.startswith('\\\\?\\UNC\\') or (value.startswith('\\\\') and not value.startswith('\\\\?\\')):
+            raise ValueError('Network SQLite paths are not supported')
+        if value.startswith('\\\\?\\'):
+            value = value[4:]
+        windows = PureWindowsPath(value)
+        if not re.fullmatch(r'[A-Za-z]:', windows.drive) or not windows.is_absolute():
+            raise ValueError('SQLite database requires an absolute local drive path')
+        uri = windows.as_uri()
+    else:
+        uri = resolved.as_uri()
+    return uri + '?mode=ro'
+
+
+def demo_directory(uid):
+    if not re.fullmatch(r'[0-9a-f]{32}', uid):
+        raise HTTPException(404, 'Unknown demo')
+    root = demo_root().resolve(strict=True)
+    directory = root / uid
+    if directory.is_symlink() or not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise HTTPException(404, 'Unknown demo')
+    return directory
+
+
+def demo_file(directory, name):
+    path = directory / name
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.resolve(strict=True) != path)):
+        raise HTTPException(409, 'Demo artifact is unavailable or unsafe')
+    return path
+
+
+def demo_metadata(uid):
+    path = demo_file(demo_directory(uid), 'workspace.json')
+    if not path.is_file():
+        raise HTTPException(404, 'Unknown demo')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def demo_snapshot(uid):
+    meta = demo_metadata(uid)
+    directory = demo_directory(uid)
+    report_path = demo_file(directory, 'morning-report.json')
+    report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.is_file() else None
+    job, events = None, []
+    state_path = demo_file(directory, 'demo.json')
+    if state_path.is_file():
+        state = json.loads(state_path.read_text(encoding='utf-8'))
+        job_id = state.get('job_id')
+        db_path = demo_file(directory, 'jobs.sqlite')
+        if job_id and db_path.is_file():
+            # Read-only connections never initialize or migrate an existing database.
+            with closing(sqlite3.connect(readonly_sqlite_uri(db_path), uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                row = db.execute('SELECT * FROM worker_jobs WHERE id=?', (job_id,)).fetchone()
+                if row:
+                    job = repair_public(dict(row))
+                    for event in db.execute('SELECT * FROM worker_events WHERE job_id=? ORDER BY sequence', (job_id,)):
+                        item = dict(event)
+                        item['details'] = json.loads(item['details'])
+                        item['details'].pop('private_patch', None)
+                        events.append(item)
+    with DEMO_LOCK:
+        active = uid in DEMO_ACTIVE
+    error_path = demo_file(directory, 'workspace-error.json')
+    error = json.loads(error_path.read_text(encoding='utf-8'))['detail'] if error_path.is_file() else None
+    return {'id': uid, **meta, 'active': active, 'job': job, 'events': events,
+            'report': report, 'error': error, 'interrupted': not active and report is None}
+
+
+def execute_demo(uid, mode):
+    from repair_demo import run
+    directory = demo_root() / uid
+    try:
+        run(directory, mode, budget_database=demo_root() / 'free-tier-budget.sqlite' if mode == 'live' else None)
+    except Exception:
+        # Exception text can contain secrets; provide bounded operational guidance.
+        (directory / 'workspace-error.json').write_text(json.dumps({'detail':
+            'Demo could not finish. Check Docker Desktop, the nightops-backend-test image, Git, and free-tier Groq configuration. No automatic retry was attempted.'}), encoding='utf-8')
+    finally:
+        with DEMO_LOCK:
+            DEMO_ACTIVE.discard(uid)
+
+
+class DemoStart(BaseModel):
+    mode: Literal['offline', 'live']
+    class Config:
+        extra = 'forbid'
+
+
+@app.post('/api/repair-demos', status_code=201)
+def start_demo(body: DemoStart):
+    if body.mode == 'live' and (os.getenv('NIGHTOPS_DEMO_LIVE') != '1'
+            or os.getenv('NIGHTOPS_FREE_TIER_ONLY') != '1'
+            or os.getenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED') != '1'
+            or not os.getenv('GROQ_API_KEY')):
+        raise HTTPException(409, 'Live demos require NIGHTOPS_DEMO_LIVE=1, NIGHTOPS_FREE_TIER_ONLY=1, NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED=1 and GROQ_API_KEY. No provider fallback is used.')
+    uid = uuid.uuid4().hex
+    directory = demo_root() / uid
+    directory.mkdir()
+    # _run requires an initially empty demo directory, so keep API metadata outside it.
+    (directory / 'workspace.json').write_text(json.dumps({'mode': body.mode, 'created_at': now()}), encoding='utf-8')
+    with DEMO_LOCK:
+        DEMO_ACTIVE.add(uid)
+    threading.Thread(target=execute_demo, args=(uid, body.mode), daemon=True).start()
+    return {'id': uid}
+
+
+@app.get('/api/repair-demos')
+def list_demos():
+    return {'demos': [demo_snapshot(p.name) for p in sorted(demo_root().iterdir(), reverse=True)
+                      if p.is_dir() and re.fullmatch(r'[0-9a-f]{32}', p.name) and (p / 'workspace.json').is_file()]}
+
+
+@app.get('/api/repair-demos/{uid}')
+def get_demo(uid: str):
+    result = demo_snapshot(uid)
+    error = demo_file(demo_directory(uid), 'workspace-error.json')
+    if error.is_file():
+        result['error'] = json.loads(error.read_text(encoding='utf-8'))['detail']
+    return result
+
+
+@app.get('/api/repair-demos/{uid}/report')
+def demo_report(uid: str):
+    demo_metadata(uid)
+    path = demo_file(demo_directory(uid), 'morning-report.json')
+    if not path.is_file():
+        raise HTTPException(409, 'Morning report is not yet available')
+    return FileResponse(path, media_type='application/json', filename='morning-report.json')
+
+
 class RepairSubmission(BaseModel):
     run_id: StrictStr
+    issue_id: StrictStr
+
+    class Config:
+        extra = 'forbid'
+
+
+class InvestigationSubmission(BaseModel):
     issue_id: StrictStr
 
     class Config:
@@ -610,6 +758,310 @@ def planned_repair(body):
         return task
     except (KeyError, TypeError, ValueError, OSError):
         raise HTTPException(422, 'Task is invalid or outside the server allowlist') from None
+
+
+@app.post('/api/runs/{uid}/investigation')
+def investigate_finding(uid: str, body: InvestigationSubmission):
+    """Pin a local finding observation; this does not attest Sonar's analysis revision."""
+    task = planned_repair(RepairSubmission(run_id=uid, issue_id=body.issue_id))
+    root = BASE.parent.resolve(strict=True)
+    name = task.permitted_paths[0]
+    try:
+        commit = workspace_git(root, 'rev-parse', '--verify', 'HEAD^{commit}').strip().decode('ascii')
+        if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', commit):
+            raise ValueError('Invalid commit')
+        entry = workspace_git(root, 'ls-tree', '-z', commit, '--', name)
+        if not (entry.startswith(b'100644 blob ') or entry.startswith(b'100755 blob ')) or not entry.endswith(b'\t' + name.encode('utf-8') + b'\0'):
+            raise ValueError('Target is not a tracked regular file')
+        size = int(workspace_git(root, 'cat-file', '-s', commit + ':' + name).strip())
+        if not 0 <= size <= 32768:
+            raise ValueError('Target exceeds size limit')
+        baseline = workspace_git(root, 'cat-file', 'blob', commit + ':' + name)
+        target = root.joinpath(*name.split('/'))
+        if (len(baseline) != size or b'\0' in baseline or target.is_symlink()
+                or not target.resolve(strict=True).is_relative_to(root)
+                or target.stat().st_size != size or target.read_bytes() != baseline):
+            raise ValueError('Target differs from pinned commit or is too large')
+        issue = json.loads(task.sonar_issue_json)
+        line = issue.get('line')
+        if type(line) is not int or not 1 <= line <= len(baseline.splitlines()):
+            raise ValueError('Finding location is outside pinned source')
+        if workspace_git(root, 'rev-parse', '--verify', 'HEAD^{commit}').strip().decode('ascii') != commit:
+            raise ValueError('Revision changed during investigation')
+        observation = {'issue_id': task.issue_id, 'file': name, 'line': line,
+                       'base_commit': commit, 'source_sha256': hashlib.sha256(baseline).hexdigest(),
+                       'sonar_revision': 'unverified', 'status': 'local_source_validated'}
+        run = get(uid)
+        observations = [row for row in run.get('investigations', []) if row.get('issue_id') != task.issue_id]
+        run['investigations'] = [*observations, observation]
+        record(run, 'Local source and finding location validated at pinned commit; Sonar analysis revision not verified.', 'observation')
+        return observation
+    except StateConflict:
+        raise HTTPException(409, 'Run changed concurrently; refresh and retry') from None
+    except (WorkspaceError, OSError, ValueError, TypeError, KeyError, UnicodeError):
+        raise HTTPException(409, 'Cannot validate the finding against a clean tracked file at the current commit; check the repository, location and allowlist.') from None
+
+
+def authorized_real_repository(root):
+    repositories = json.loads(os.getenv('NIGHTOPS_REPAIR_REPOSITORIES', '[]'))
+    if not isinstance(repositories, list) or any(not isinstance(p, str) for p in repositories):
+        raise ValueError('Repository allowlist invalid')
+    return any(Path(p).is_absolute() and not Path(p).is_symlink()
+               and Path(p).resolve(strict=True) == root for p in repositories)
+
+
+@app.post('/api/runs/{uid}/free-tier-plan')
+def free_tier_plan(uid: str):
+    if (os.getenv('NIGHTOPS_REAL_REPAIR_ENABLED') != '1' or os.getenv('NIGHTOPS_FREE_TIER_ONLY') != '1'
+            or os.getenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED') != '1'
+            or not os.getenv('GROQ_API_KEY')):
+        raise HTTPException(409, 'Free-tier planning requires explicit real-repair opt-in, NIGHTOPS_FREE_TIER_ONLY=1, NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED=1 and GROQ_API_KEY; provider billing is not verified.')
+    root = BASE.parent.resolve(strict=True)
+    if STORE.resolve().is_relative_to(root):
+        raise HTTPException(409, 'Configure NIGHTOPS_RUNS outside the trusted repository before planning')
+    try:
+        if not authorized_real_repository(root):
+            raise ValueError('Repository not allowed')
+    except (ValueError, OSError, TypeError):
+        raise HTTPException(409, 'Configure NIGHTOPS_REPAIR_REPOSITORIES to explicitly allow the trusted repository') from None
+    run = get(uid)
+    if run.get('source') != 'sonarqube' or run.get('phase') != 'complete':
+        raise HTTPException(409, 'Completed SonarQube findings required')
+    observations = {row['issue_id'] for row in run.get('investigations', []) if row.get('status') == 'local_source_validated'}
+    tasks = [item for item in run.get('tasks', []) if item.get('issue_id') in observations][:10]
+    if not tasks:
+        raise HTTPException(409, 'Validate at least one supported finding against local source first')
+    candidates = []
+    for item in tasks:
+        finding = investigate_finding(uid, InvestigationSubmission(issue_id=item['issue_id']))
+        candidates.append({'issue_id': finding['issue_id'], 'file': finding['file'], 'line': finding['line'],
+                           'base_commit': finding['base_commit'], 'rule': item.get('rule'),
+                           'severity': item.get('severity'), 'message': (item.get('message') or '')[:300]})
+    if len({item['base_commit'] for item in candidates}) != 1:
+        raise HTTPException(409, 'Repository revision changed; validate findings again')
+    try:
+        budget = FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
+        plan = plan_findings(STORE / 'real-planning.sqlite', budget, uid, candidates)
+        run = get(uid)
+        run['free_tier_plan'] = plan
+        record(run, 'Free-tier Omega planning completed for locally validated findings; Sonar analysis revision remains unverified.', 'planning_summary')
+        return plan
+    except (PlanningUnavailable, ValueError, OSError, sqlite3.Error, StateConflict):
+        raise HTTPException(409, 'Planning unavailable or requires reconciliation. Check free-tier configuration, limits and existing checkpoints; no provider fallback or automatic retry was attempted.') from None
+
+
+REAL_ACTIVE = set()
+REAL_LOCK = threading.Lock()
+
+
+def real_root():
+    root = filesystem_path(STORE / 'real-repairs')
+    root.mkdir(parents=True, exist_ok=True)
+    return root.resolve(strict=True)
+
+
+def real_directory(uid):
+    if not re.fullmatch(r'[0-9a-f]{32}', uid):
+        raise HTTPException(404, 'Unknown real repair')
+    root = real_root()
+    directory = root / uid
+    if directory.is_symlink() or not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise HTTPException(404, 'Unknown real repair')
+    return directory
+
+
+def real_state(uid):
+    directory = real_directory(uid)
+    path = demo_file(directory, 'state.json')
+    if not path.is_file():
+        raise HTTPException(404, 'Unknown real repair')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def real_orchestrator(directory, state, *, execute=False):
+    if state.get('job_id') and not demo_file(directory, 'jobs.sqlite').is_file():
+        raise ValueError('Repair checkpoint database is unavailable')
+    root = BASE.parent.resolve(strict=True)
+    if state['repository'] != str(root):
+        raise ValueError('Repository configuration changed')
+    def recover(path):
+        workspace = RepairWorkspace.recover(path, root)
+        if workspace.base_commit != state['base_commit']:
+            raise ValueError('Repair workspace revision changed')
+        return workspace
+    if not execute:
+        return WorkerOrchestrator(directory / 'jobs.sqlite', lambda task: None, workspace_recover=recover)
+    budget = FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
+    transport = OmegaProposalTransport(directory / 'proposal_calls.sqlite', budget, preserve_review=True)
+    def workspace(task):
+        observation = investigate_finding(state['run_id'], InvestigationSubmission(issue_id=task.issue_id))
+        if (observation['base_commit'] != state['base_commit'] or
+                observation['source_sha256'] != state['source_sha256']):
+            raise ValueError('Repository changed since the approved plan')
+        return RepairWorkspace(root, state['base_commit'], list(task.permitted_paths), parent=directory)
+    verifier = DockerPatchVerifier(state['snapshot_files'], reviewer=budget)
+    return WorkerOrchestrator(directory / 'jobs.sqlite', workspace, TirionProposalExecutor(transport),
+                              workspace_recover=recover, verifier=verifier)
+
+
+def run_real_repair(uid):
+    try:
+        state = real_state(uid)
+        worker = real_orchestrator(real_directory(uid), state, execute=True)
+        worker.dispatch(state['job_id'])
+    except Exception:
+        # The persisted worker events contain sanitized diagnostics; never persist exception text.
+        try:
+            write_json(real_directory(uid) / 'error.json', {'message': 'Repair execution stopped or could not start. Check Docker, free-tier credentials, configuration and the persisted checkpoint. No automatic retry was attempted.'})
+        except (OSError, HTTPException):
+            pass
+    finally:
+        with REAL_LOCK:
+            REAL_ACTIVE.discard(uid)
+
+
+class RealRepairStart(BaseModel):
+    run_id: StrictStr
+    issue_id: StrictStr
+    class Config:
+        extra = 'forbid'
+
+
+@app.post('/api/real-repairs', status_code=201)
+def start_real_repair(body: RealRepairStart):
+    if (os.getenv('NIGHTOPS_REAL_REPAIR_ENABLED') != '1' or os.getenv('NIGHTOPS_DOCKER_VERIFICATION') != '1'
+            or os.getenv('NIGHTOPS_FREE_TIER_ONLY') != '1' or os.getenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED') != '1'
+            or not os.getenv('GROQ_API_KEY')):
+        raise HTTPException(409, 'Real repair requires explicit real-repair and Docker opt-in, free-tier confirmation and a Groq credential.')
+    task = planned_repair(RepairSubmission(run_id=body.run_id, issue_id=body.issue_id))
+    run = get(body.run_id)
+    plan = run.get('free_tier_plan') or {}
+    if body.issue_id not in plan.get('issue_ids', []):
+        raise HTTPException(409, 'A completed free-tier Omega plan selecting this finding is required')
+    observation = investigate_finding(body.run_id, InvestigationSubmission(issue_id=body.issue_id))
+    if observation['base_commit'] != plan.get('base_commit'):
+        raise HTTPException(409, 'Repository revision changed after planning; start a new investigation')
+    root = BASE.parent.resolve(strict=True)
+    try:
+        files = json.loads(os.getenv('NIGHTOPS_DOCKER_SNAPSHOT_FILES', '[]'))
+        if (not authorized_real_repository(root) or not isinstance(files, list)
+                or any(not isinstance(p, str) for p in files) or task.permitted_paths[0] not in files
+                or not any(p.startswith('backend/test_') and p.endswith('.py') for p in files)
+                or STORE.resolve().is_relative_to(root)):
+            raise ValueError('Real repair configuration invalid')
+        _check_values(json.loads(task.sonar_issue_json))
+        # Validate limits and provider configuration before accepting the request.
+        FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
+    except (ValueError, OSError, sqlite3.Error, TypeError):
+        raise HTTPException(409, 'Configure an explicit repository allowlist, tracked Docker snapshot including target and tests, private run store outside the checkout, and valid free-tier limits.') from None
+    # Claim the run/finding/revision before creating or dispatching a job. An
+    # interrupted claim is never silently retried or turned into a second job.
+    uid = uuid.uuid4().hex
+    with closing(sqlite3.connect(STORE / 'real-repair-index.sqlite', timeout=30, isolation_level=None)) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS claims (run_id TEXT NOT NULL, issue_id TEXT NOT NULL, base_commit TEXT NOT NULL, id TEXT NOT NULL UNIQUE, PRIMARY KEY(run_id, issue_id, base_commit))')
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT id FROM claims WHERE run_id=? AND issue_id=? AND base_commit=?',
+                         (body.run_id, body.issue_id, observation['base_commit'])).fetchone()
+        if row:
+            db.commit()
+            try:
+                existing = demo_file(real_directory(row[0]), 'state.json')
+                if existing.is_file():
+                    return {'id': row[0]}
+            except HTTPException:
+                pass
+            raise HTTPException(409, 'Previous repair claim requires reconciliation; no duplicate dispatch was attempted')
+        db.execute('INSERT INTO claims VALUES (?, ?, ?, ?)', (body.run_id, body.issue_id, observation['base_commit'], uid))
+        db.commit()
+    directory = real_root() / uid
+    directory.mkdir()
+    state = {'run_id': body.run_id, 'issue_id': body.issue_id, 'repository': str(root),
+             'base_commit': observation['base_commit'], 'source_sha256': observation['source_sha256'],
+             'snapshot_files': files, 'created_at': now()}
+    worker = real_orchestrator(directory, state)
+    state['job_id'] = worker.submit(task, run_id=body.run_id)
+    write_json(directory / 'state.json', state)
+    with REAL_LOCK:
+        REAL_ACTIVE.add(uid)
+    threading.Thread(target=run_real_repair, args=(uid,), daemon=True).start()
+    return {'id': uid}
+
+
+def real_snapshot(uid):
+    directory = real_directory(uid)
+    state = real_state(uid)
+    worker = real_orchestrator(directory, state)
+    job = worker.get(state['job_id'])
+    events = worker.events(job['id'])
+    patch = None
+    if job.get('patch_digest') and job.get('workspace_directory') and not job.get('active'):
+        workspace = RepairWorkspace.recover(job['workspace_directory'], Path(state['repository']))
+        if workspace.base_commit != state['base_commit']:
+            raise HTTPException(409, 'Repair checkpoint revision changed')
+        data = workspace.generate_patch()
+        workspace.validate_patch(data)
+        if hashlib.sha256(data).hexdigest() != job['patch_digest']:
+            raise HTTPException(409, 'Repair checkpoint patch changed')
+        patch = data.decode('utf-8')
+    with REAL_LOCK:
+        active = uid in REAL_ACTIVE
+    error = demo_file(directory, 'error.json')
+    return {'id': uid, 'run_id': state['run_id'], 'issue_id': state['issue_id'],
+            'base_commit': state['base_commit'], 'created_at': state['created_at'],
+            'job': repair_public(job), 'events': events, 'patch': patch, 'active': active,
+            'error': json.loads(error.read_text(encoding='utf-8'))['message'] if error.is_file() else None}
+
+
+@app.get('/api/real-repairs')
+def list_real_repairs():
+    return {'repairs': [real_snapshot(p.name) for p in real_root().iterdir()
+                        if p.is_dir() and re.fullmatch(r'[0-9a-f]{32}', p.name) and (p / 'state.json').is_file()]}
+
+
+@app.get('/api/real-repairs/{uid}')
+def get_real_repair(uid: str):
+    return real_snapshot(uid)
+
+
+@app.post('/api/real-repairs/{uid}/approve')
+def approve_real_repair(uid: str, body: RepairApproval):
+    directory = real_directory(uid)
+    state = real_state(uid)
+    worker = real_orchestrator(directory, state)
+    repair_call(lambda: worker.approve(state['job_id'], body.patch_digest, body.execution_id))
+    return real_snapshot(uid)
+
+
+@app.post('/api/real-repairs/{uid}/reject')
+def reject_real_repair(uid: str):
+    directory = real_directory(uid)
+    state = real_state(uid)
+    worker = real_orchestrator(directory, state)
+    repair_call(lambda: worker.reject(state['job_id']))
+    return real_snapshot(uid)
+
+
+@app.get('/api/real-repairs/{uid}/patch')
+def deliver_real_patch(uid: str):
+    directory = real_directory(uid)
+    state = real_state(uid)
+    worker = real_orchestrator(directory, state)
+    data = repair_call(lambda: worker.delivery(state['job_id']))
+    return PlainTextResponse(data.decode('utf-8'), media_type='text/x-diff')
+
+
+@app.get('/api/real-repairs/{uid}/report')
+def real_repair_report(uid: str):
+    snapshot = real_snapshot(uid)
+    run = get(snapshot['run_id'])
+    report = render_morning_report(run, [snapshot['job']], repair_events={snapshot['job']['id']: snapshot['events']})
+    report['execution'] = 'Real repair checkpoint with free-tier Omega proposals; Tirion CLI remains disabled. Sonar analysis revision is unverified.'
+    report['costs']['planning_usage'] = (run.get('free_tier_plan') or {}).get('usage')
+    if snapshot['job'].get('state') == 'awaiting_approval':
+        report['pending_approvals'].append({'kind': 'human_repair_approval', 'job_id': snapshot['job']['id'],
+                                            'digest': snapshot['job'].get('patch_digest')})
+    return JSONResponse({'report': report, 'patch': snapshot['patch'], 'sonar_analysis_revision': 'unverified'},
+                        headers={'Content-Disposition': 'attachment; filename="morning-report.json"'})
 
 
 @app.post('/api/repair-jobs', status_code=201)

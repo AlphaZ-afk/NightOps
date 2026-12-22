@@ -10,12 +10,12 @@ try:
     from backend.patch_verifier import DockerPatchVerifier, is_approved
     from backend.tirion_worker import RepairTask
     from backend.repair_workspace import RepairWorkspace
-    from backend.worker_orchestrator import WorkerOrchestrator, StateConflict
+    from backend.worker_orchestrator import WorkerOrchestrator, StateConflict, _outcome
 except ModuleNotFoundError:
     from patch_verifier import DockerPatchVerifier, is_approved
     from tirion_worker import RepairTask
     from repair_workspace import RepairWorkspace
-    from worker_orchestrator import WorkerOrchestrator, StateConflict
+    from worker_orchestrator import WorkerOrchestrator, StateConflict, _outcome
 
 
 IMAGE = 'sha256:' + 'a' * 64
@@ -50,9 +50,16 @@ class RunnerDouble:
         self.outcomes = iter(outcomes)
         self.calls = []
         self.cancelled = False
+        self.snapshot_value = '2' * 64
+        self.snapshot_calls = []
+        self.image_value = IMAGE
+
+    def snapshot_digest(self, path, files):
+        self.snapshot_calls.append((path, tuple(files)))
+        return self.snapshot_value
 
     def image_identity(self):
-        return IMAGE
+        return self.image_value
 
     def run(self, command_id, path, files, **kwargs):
         self.calls.append((command_id, path, tuple(files), kwargs))
@@ -222,6 +229,208 @@ def test_pending_external_checks_resume_without_reexecuting_worker(tmp_path, mis
     assert executor.calls == 1 and len(runner.calls) == 2
     reopened.approve(job_id, resumed['patch_digest'], resumed['execution_id'])
     assert reopened.delivery(job_id) == workspace.patch
+
+
+@pytest.mark.parametrize('override', [
+    {'exit_code': 2, 'output': '1 failed'},
+    {'exit_code': 1, 'output': '0 failed'},
+    {'exit_code': 1, 'output': '1 failed', 'snapshot_digest': '1' * 64},
+    {'exit_code': 1, 'output': '1 failed', 'timed_out': True},
+])
+def test_non_actionable_docker_failures_do_not_trigger_correction(override):
+    workspace = WorkspaceDouble()
+    verifier = DockerPatchVerifier(FILES, runner=RunnerDouble([result('1'), result('2', status='failed', **override)]))
+    baseline = verifier.baseline(TASK, workspace, 'exec')
+    workspace.changed = True
+    value = verifier.verify(TASK, workspace, 'exec', workspace.patch, baseline)
+    assert _outcome(value, TASK, workspace.base_commit, 'exec', hashlib.sha256(workspace.patch).hexdigest()) == 'failed'
+
+
+def test_semantic_failure_causes_bounded_correction_with_safe_case_feedback(tmp_path):
+    workspace = WorkspaceDouble()
+    workspace.directory = tmp_path / 'workspace'
+    workspace.create_workspace = lambda: workspace.path
+    workspace.generate_patch = lambda: workspace.patch
+    class Executor:
+        def __init__(self):
+            self.tasks = []
+        def execute(self, task, candidate, execution_id):
+            self.tasks.append(task)
+            candidate.changed = True
+            candidate.patch = f'patch-{len(self.tasks)}'.encode()
+        def cancel(self, execution_id):
+            pass
+    executor = Executor()
+    failure = result('2', status='failed', exit_code=1,
+                     output='1 failed, 7 passed; failed fixture cases: two')
+    runner = RunnerDouble([result('1'), failure, result('3', output='8 passed')])
+    verifier = DockerPatchVerifier(FILES, runner=runner)
+    orchestrator = WorkerOrchestrator(tmp_path / 'jobs.sqlite', lambda task: workspace, executor,
+                                      verifier=verifier, workspace_recover=lambda directory: workspace)
+    job_id = orchestrator.submit(TASK)
+    orchestrator.dispatch(job_id)
+    assert orchestrator.get(job_id)['state'] == 'awaiting_review'
+    assert len(executor.tasks) == 2 and len(runner.calls) == 3
+    assert 'failed fixture cases: two' in executor.tasks[1].repair_instructions
+    assert '1 failed, 7 passed' in executor.tasks[1].repair_instructions
+
+
+def test_correction_feedback_reaches_proposal_prompt_without_raw_evidence(tmp_path):
+    import json
+    try:
+        from backend.tirion_proposal import TirionProposalExecutor
+        from backend.docker_runner import _sanitized_output
+    except ModuleNotFoundError:
+        from tirion_proposal import TirionProposalExecutor
+        from docker_runner import _sanitized_output
+
+    workspace = WorkspaceDouble()
+    workspace.directory = tmp_path / 'workspace'
+    workspace.source = 'original'
+    workspace.create_workspace = lambda: workspace.path
+    workspace.generate_patch = lambda: workspace.patch
+    workspace.proposal_source = lambda target: (workspace.source, hashlib.sha256(workspace.source.encode()).hexdigest())
+    workspace.baseline_source = lambda target: ('original', hashlib.sha256(b'original').hexdigest())
+    def apply(target, original, replacement, digest):
+        assert original == workspace.source
+        assert digest == hashlib.sha256(workspace.source.encode()).hexdigest()
+        workspace.source = replacement
+        workspace.patch = replacement.encode()
+        workspace.changed = True
+    workspace.apply_proposal = apply
+
+    class Transport:
+        def __init__(self):
+            self.prompts = []
+        def propose(self, request, *, timeout, cancellation_event):
+            self.prompts.append(request['prompt'])
+            data = json.loads(request['prompt'].split('\n', 1)[1])
+            proposal = {'target_file': data['target_file'], 'source_sha256': data['source_sha256'],
+                        'original_text': data['source'],
+                        'replacement_text': 'candidate' if len(self.prompts) == 1 else 'corrected',
+                        'repair_explanation': 'adjust', 'expected_outcome': 'preserve behavior'}
+            return json.dumps({'schema_version': 1, 'exit_code': 0, 'exit_classification': 'success',
+                               'outcome': {'status': 'completed'}, 'structured_output': proposal}).encode()
+        def cancel(self, execution_id):
+            pass
+    transport = Transport()
+    raw_output = (b'FAILED backend/test_core.py::test_eligible[two] - do-not-disclose\n'
+                  b'private output do-not-disclose\n1 failed, 7 passed in 0.01s\n')
+    failure = result('2', status='failed', exit_code=1,
+                     output=_sanitized_output(raw_output), private='do-not-disclose')
+    runner = RunnerDouble([result('1'), failure, result('3', output='8 passed')])
+    verifier = DockerPatchVerifier(FILES, runner=runner)
+    task = RepairTask('issue', ('backend/core.py',), 'Repair', ('backend_pytest',),
+                      sonar_issue_json=json.dumps({'key': 'issue', 'file': 'backend/core.py'}))
+    orchestrator = WorkerOrchestrator(tmp_path / 'jobs.sqlite', lambda task: workspace,
+                                      TirionProposalExecutor(transport), verifier=verifier)
+    job_id = orchestrator.submit(task)
+    orchestrator.dispatch(job_id)
+    assert orchestrator.get(job_id)['state'] == 'awaiting_review'
+    assert len(transport.prompts) == 2
+    assert all('preserve the original behavior and exact return types' in prompt for prompt in transport.prompts)
+    first = json.loads(transport.prompts[0].split('\n', 1)[1])
+    second = json.loads(transport.prompts[1].split('\n', 1)[1])
+    assert 'Verification failure evidence:' not in first['task']['repair_instructions']
+    assert second['task']['repair_instructions'] == first['task']['repair_instructions']
+    assert second['baseline_source'] == 'original'
+    assert second['verification_feedback']['failed_checks'][0]['summary'] == '1 failed, 7 passed; failed fixture cases: two'
+    assert 'do-not-disclose' not in transport.prompts[1]
+    assert second['source'] == 'candidate'
+
+
+def test_review_only_resumption_reuses_tests_and_leaves_sonar_pending(tmp_path):
+    import json
+    workspace = WorkspaceDouble()
+    workspace.directory = tmp_path / 'workspace'
+    workspace.create_workspace = lambda: workspace.path
+    workspace.generate_patch = lambda: workspace.patch
+    class Executor:
+        calls = 0
+        def execute(self, task, candidate, execution_id):
+            self.calls += 1
+            candidate.changed = True
+        def cancel(self, execution_id):
+            pass
+    executor = Executor()
+    runner = RunnerDouble([result('1'), result('2')])
+    sonar_calls = []
+    verifier = DockerPatchVerifier(FILES, runner=runner, reanalyzer=lambda *args: sonar_calls.append(args))
+    orchestrator = WorkerOrchestrator(tmp_path / 'jobs.sqlite', lambda task: workspace, executor,
+                                      verifier=verifier, workspace_recover=lambda directory: workspace)
+    task = RepairTask('issue', ('backend/core.py',), 'Repair', ('Reanalyse',), ('backend_pytest',), True)
+    job_id = orchestrator.submit(task)
+    orchestrator.dispatch(job_id)
+    first = orchestrator.get(job_id)
+    assert first['state'] == 'awaiting_review'
+    verifier.reviewer = reviewer
+    orchestrator.resume_verification(job_id, review_only=True)
+    resumed = orchestrator.get(job_id)
+    evidence = json.loads(resumed['verification_evidence'])
+    assert resumed['state'] == 'awaiting_reanalysis'
+    assert evidence['review']['status'] == 'passed' and evidence['sonar_reanalysis']['status'] == 'not_executed'
+    assert resumed['patch_digest'] == first['patch_digest'] and resumed['execution_id'] == first['execution_id']
+    assert executor.calls == 1 and len(runner.calls) == 2 and len(runner.snapshot_calls) == 2
+    assert sonar_calls == []
+    with pytest.raises(StateConflict):
+        orchestrator.approve(job_id, resumed['patch_digest'], resumed['execution_id'])
+
+
+@pytest.mark.parametrize('changed', ['snapshot', 'image'])
+def test_review_only_rejects_changed_verification_inputs_before_review(tmp_path, changed):
+    workspace = WorkspaceDouble()
+    workspace.directory = tmp_path / 'workspace'
+    workspace.create_workspace = lambda: workspace.path
+    workspace.generate_patch = lambda: workspace.patch
+    class Executor:
+        def execute(self, task, candidate, execution_id):
+            candidate.changed = True
+        def cancel(self, execution_id):
+            pass
+    runner = RunnerDouble([result('1'), result('2')])
+    reviews = []
+    verifier = DockerPatchVerifier(FILES, runner=runner)
+    orchestrator = WorkerOrchestrator(tmp_path / 'jobs.sqlite', lambda task: workspace, Executor(),
+                                      verifier=verifier, workspace_recover=lambda directory: workspace)
+    job_id = orchestrator.submit(TASK)
+    orchestrator.dispatch(job_id)
+    verifier.reviewer = lambda *args: reviews.append(args)
+    if changed == 'snapshot':
+        runner.snapshot_value = 'f' * 64
+    else:
+        runner.image_value = 'sha256:' + 'f' * 64
+    with pytest.raises(ValueError):
+        orchestrator.resume_verification(job_id, review_only=True)
+    assert reviews == [] and len(runner.calls) == 2
+    assert orchestrator.get(job_id)['state'] == 'failed'
+
+
+def test_review_only_detects_input_change_during_review(tmp_path):
+    workspace = WorkspaceDouble()
+    workspace.directory = tmp_path / 'workspace'
+    workspace.create_workspace = lambda: workspace.path
+    workspace.generate_patch = lambda: workspace.patch
+    class Executor:
+        def execute(self, task, candidate, execution_id):
+            candidate.changed = True
+        def cancel(self, execution_id):
+            pass
+    runner = RunnerDouble([result('1'), result('2')])
+    verifier = DockerPatchVerifier(FILES, runner=runner)
+    orchestrator = WorkerOrchestrator(tmp_path / 'jobs.sqlite', lambda task: workspace, Executor(),
+                                      verifier=verifier, workspace_recover=lambda directory: workspace)
+    job_id = orchestrator.submit(TASK)
+    orchestrator.dispatch(job_id)
+    original = orchestrator.get(job_id)['verification_evidence']
+    def changing_reviewer(*args):
+        runner.snapshot_value = 'f' * 64
+        return reviewer(*args)
+    verifier.reviewer = changing_reviewer
+    with pytest.raises(ValueError):
+        orchestrator.resume_verification(job_id, review_only=True)
+    assert orchestrator.get(job_id)['state'] == 'failed'
+    assert orchestrator.get(job_id)['verification_evidence'] == original
+    assert len(runner.calls) == 2
 
 
 def test_resume_rejects_changed_patch_without_executing_worker(tmp_path):
