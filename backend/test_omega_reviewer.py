@@ -1,4 +1,5 @@
 """Offline Omega reviewer contract tests: no subprocesses or provider requests."""
+import difflib
 import hashlib
 import json
 import sqlite3
@@ -334,3 +335,35 @@ def test_changed_patch_after_provider_response_is_pending(tmp_path):
     workspace.generate_patch = lambda: b'changed'
     reviewer = OmegaReviewer(tmp_path / 'budget.sqlite', invoke=lambda request: response())
     assert reviewer(TASK, workspace, 'exec', workspace.patch, {'results': [result('1')]}, result('2'))['status'] == 'not_executed'
+
+def test_exact_css_review_compacts_only_unchanged_context_and_binds_full_patch(tmp_path):
+    target='backend/shift.html'
+    issue={'key':'AaKJr6N0mly3cZBwKoJb','rule':'css:S4649','file':target,'line':4}
+    task=RepairTask(issue['key'],(target,),'Add generic serif',('Reanalyse',),
+                    ('backend_pytest',),True,json.dumps(issue))
+    class HtmlWorkspace(WorkspaceDouble):
+        original='outside-'+'x'*1200+'\n'+'em{font-family:Georgia;color:#bcdbff}\n'+'outside-'+'y'*1200+'\n'
+        candidate=original.replace('Georgia;', 'Georgia, serif;')
+        def baseline_source(self,_):return self.original,hashlib.sha256(self.original.encode()).hexdigest()
+        def proposal_source(self,_):return self.candidate,hashlib.sha256(self.candidate.encode()).hexdigest()
+        def inspect_changes(self):return [target]
+        def generate_patch(self):return ''.join(difflib.unified_diff(self.original.splitlines(True),self.candidate.splitlines(True),'a/'+target,'b/'+target)).encode()
+        def validate_patch(self,patch):assert self.generate_patch()==patch
+    ws=HtmlWorkspace()
+    seen=[]
+    reviewer=OmegaReviewer(tmp_path/'budget.sqlite',invoke=lambda req:(seen.append(req) or response()))
+    before={'status':'passed','base_commit':ws.base_commit,'execution_id':'exec','image_id':result('1')['image_id'],'snapshot_digest':'1'*64,'results':[result('1')]}
+    patch=ws.generate_patch()
+    assert len(patch)>2560
+    value=reviewer(task,ws,'exec',patch,before,result('2'))
+    assert value['status']=='passed' and value['patch_digest']==hashlib.sha256(patch).hexdigest()
+    payload=json.loads(seen[0]['input'])
+    assert payload['full_patch_sha256']==value['patch_digest']
+    assert payload['baseline_source_sha256']==ws.baseline_source(target)[1]
+    assert payload['candidate_source_sha256']==ws.proposal_source(target)[1]
+    assert '-em{font-family:Georgia;color:#bcdbff}' in payload['diff']
+    assert '+em{font-family:Georgia, serif;color:#bcdbff}' in payload['diff']
+    assert 'outside-' not in payload['diff']
+    ws.candidate += '<script>unrelated()</script>'
+    value=reviewer(task,ws,'exec2',ws.generate_patch(),before,result('2'))
+    assert value['status']=='not_executed' and len(seen)==1
