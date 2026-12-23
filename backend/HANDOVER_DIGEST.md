@@ -7,13 +7,20 @@ API/model calls or actions. The export schema is the one from
 and later revision-bound main analysis receipt separately.
 
 ```powershell
-python -B backend/handover_digest.py evidence.json --repair repair.json --recovery recovery-proof.json --main later-main-proof.json --format markdown
+$envelope = @{
+  watch = (Get-Content -Raw -LiteralPath evidence.json | ConvertFrom-Json -AsHashtable)
+  repair = (Get-Content -Raw -LiteralPath repair.json | ConvertFrom-Json -AsHashtable)
+  recovery = (Get-Content -Raw -LiteralPath recovery-proof.json | ConvertFrom-Json -AsHashtable)
+  main = (Get-Content -Raw -LiteralPath later-main-proof.json | ConvertFrom-Json -AsHashtable)
+}
+$envelope | ConvertTo-Json -Depth 100 -Compress | python -B backend/handover_digest.py --format markdown
 ```
 
 Use `--format json` for a UI integration, or `--fixture` for a demonstration
 using historical exports in offline tests. Historical timestamps are converted
 to IST; a later main analysis never rewrites a historical watch outcome.
-The command only reads artifacts and prints the digest. It does not overwrite
+Use PowerShell 7 for this example; the CLI accepts a bounded JSON envelope on stdin,
+not file path arguments. Omit unavailable optional keys. It does not overwrite
 the original report.
 
 A completed watch is not necessarily a passed quality gate. Recorded model

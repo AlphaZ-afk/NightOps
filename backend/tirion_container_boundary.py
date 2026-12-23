@@ -126,13 +126,17 @@ class FramedProcess:
             except OSError:pass
 
 
+PRIVATE_WORKSPACE = '/nightops-work'
+PRIVATE_TMPFS = 'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=65534,gid=65534'
+
+
 def docker_create_args(docker, image, execution_id):
     if not re.fullmatch(r'sha256:[0-9a-f]{64}',image) or not re.fullmatch(r'[0-9a-f]{32}',execution_id):
         raise BoundaryRefusal('Invalid immutable image or execution ID')
     return [docker,'create','--name','nightops-tirion-'+execution_id,'--label','org.nightops.execution='+execution_id,
             '--network','none','--read-only','--cap-drop','ALL','--security-opt','no-new-privileges=true',
             '--pids-limit','48','--memory','768m','--cpus','1','--user','65534:65534',
-            '--tmpfs','/tmp:rw,nosuid,nodev,size=128m','--init','-i',image]
+            '--tmpfs',PRIVATE_WORKSPACE+':'+PRIVATE_TMPFS,'--init','-i',image]
 
 
 def validate_container(inspect, image, execution_id):
@@ -147,8 +151,8 @@ def validate_container(inspect, image, execution_id):
                        for x in (host.get('SecurityOpt') or []))
             or not 0 < host.get('PidsLimit',0) <=48 or not 0 < host.get('Memory',0) <=768*1024*1024
             or not 0 < host.get('NanoCpus',0) <=1_000_000_000
-            or set((host.get('Tmpfs') or {}).keys())!={'/tmp'}
-            or any(x.get('Type')!='tmpfs' or x.get('Destination')!='/tmp' for x in inspect.get('Mounts',[]))
+            or (host.get('Tmpfs') or {}) != {PRIVATE_WORKSPACE:PRIVATE_TMPFS}
+            or any(x.get('Type')!='tmpfs' or x.get('Destination')!=PRIVATE_WORKSPACE for x in inspect.get('Mounts',[]))
             or any(x.split('=',1)[0] in ('GROQ_API_KEY','OPENAI_API_KEY','GITHUB_TOKEN','SONAR_TOKEN')
                    for x in (config.get('Env') or []))):
         raise BoundaryRefusal('Docker inspect did not establish required boundary')

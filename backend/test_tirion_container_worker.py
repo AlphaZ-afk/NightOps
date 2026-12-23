@@ -26,6 +26,7 @@ def test_worker_requires_nonroot_no_network_readonly_and_no_keys(monkeypatch):
     monkeypatch.setattr(worker.os,'getuid',lambda:65534,raising=False)
     for key in ('GROQ_API_KEY','OPENAI_API_KEY','GITHUB_TOKEN','SONAR_TOKEN'):
         monkeypatch.delenv(key,raising=False)
+    monkeypatch.setattr(worker,'check_private_workspace',lambda:None)
     worker.check_container()
     monkeypatch.setenv('GROQ_API_KEY','fixture')
     with pytest.raises(RuntimeError,match='credential'):worker.check_container()
@@ -78,6 +79,19 @@ def test_worker_builds_fixed_tool_disabled_offline_cli_with_only_mocked_process(
     assert captured[0]['kind']=='containment_ready' and captured[-1]['kind']=='worker_result'
     configuration=(tmp_path/'nightops-home'/'config'/'user-settings.toml').read_text()
     assert '127.0.0.1:18742' in configuration and 'source = "none"' in configuration
+
+
+def test_workspace_requires_private_owner_mode_and_directory(monkeypatch):
+    import stat
+    value=SimpleNamespace(st_mode=stat.S_IFDIR|0o700,st_uid=65534,st_gid=65534)
+    monkeypatch.setattr(worker,'Path',lambda _ : SimpleNamespace(lstat=lambda:value))
+    worker.check_private_workspace()
+    for invalid in (stat.S_IFDIR|0o777,stat.S_IFLNK|0o700):
+        value.st_mode=invalid
+        with pytest.raises(RuntimeError,match='Private worker workspace'):worker.check_private_workspace()
+    value.st_mode=stat.S_IFDIR|0o700
+    value.st_uid=0
+    with pytest.raises(RuntimeError,match='Private worker workspace'):worker.check_private_workspace()
 
 
 

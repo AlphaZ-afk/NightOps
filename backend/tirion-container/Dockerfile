@@ -11,5 +11,6 @@ FROM python:3.13-slim
 LABEL org.nightops.tirion.archive-sha256="1f6485f557e6669a2d766d57c0500490cc8fe2ecbd40a606ba7b7773d5b0529e"
 COPY --from=release /usr/local/bin/tirion /usr/local/bin/tirion
 COPY tirion_container_worker.py /opt/nightops-worker.py
+RUN install -d -m 0700 -o 65534 -g 65534 /nightops-work
 USER 65534:65534
 ENTRYPOINT ["python","-B","/opt/nightops-worker.py"]

@@ -159,6 +159,17 @@ def test_repair_test_failure(mutate):
     assert "Repair test results unavailable or unverified" in render(repair=r)
 
 
+def test_cli_envelope_accepts_only_bounded_structured_data():
+    import io
+    import json
+    from handover_digest import read_envelope
+    payload={"watch":watch(),"repair":repair()}
+    assert read_envelope(io.BytesIO(json.dumps(payload).encode()))==payload
+    for invalid in ({"watch":"../../private.json"},{"watch":{},"path":"private.json"},[],{}):
+        with pytest.raises(ValueError):read_envelope(io.BytesIO(json.dumps(invalid).encode()))
+    with pytest.raises(ValueError,match="exceeds limit"):read_envelope(io.BytesIO(b"x"*(2*1024*1024+1)))
+
+
 def test_missing_or_failed_live_guard():
     expected = SimpleNamespace(head_sha=HEAD, base_sha=BASE, repository="owner/repo", number=7)
     result = verify_for_approval(generate_digest(watch()), expected=expected, github=None, sonar=None,

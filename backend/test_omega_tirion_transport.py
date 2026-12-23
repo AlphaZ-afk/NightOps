@@ -72,10 +72,11 @@ def test_docker_command_and_inspect_reject_host_exposure():
     inspect={'Image':IMAGE,'Config':{'Labels':{'org.nightops.execution':EXECUTION},'User':'65534:65534','Env':[]},
         'HostConfig':{'NetworkMode':'none','ReadonlyRootfs':True,'Privileged':False,'CapDrop':['ALL'],
             'SecurityOpt':['no-new-privileges:true'],'PidsLimit':48,'Memory':768*1024*1024,
-            'NanoCpus':1000000000,'Tmpfs':{'/tmp':'rw'},'Binds':None},'Mounts':[]}
+            'NanoCpus':1000000000,'Tmpfs':{'/nightops-work':'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=65534,gid=65534'},'Binds':None},'Mounts':[]}
     validate_container(inspect,IMAGE,EXECUTION)
     for field,value in [('NetworkMode','bridge'),('ReadonlyRootfs',False),('Binds',['C:/Users:/host']),
-                        ('Privileged',True),('CapAdd',['SYS_ADMIN']),('PidsLimit',0),('SecurityOpt',[])]:
+                        ('Privileged',True),('CapAdd',['SYS_ADMIN']),('PidsLimit',0),('SecurityOpt',[]),
+                        ('Tmpfs',{'/nightops-work':'rw,mode=0777'})]:
         bad={**inspect,'HostConfig':{**inspect['HostConfig'],field:value}}
         with pytest.raises(BoundaryRefusal):validate_container(bad,IMAGE,EXECUTION)
 
@@ -245,7 +246,7 @@ def test_mock_docker_boundary_runs_one_fixture_protocol_and_cleans_container(mon
                     'User':'65534:65534','Env':[]},
                     'HostConfig':{'NetworkMode':'none','ReadonlyRootfs':True,'Privileged':False,'CapDrop':['ALL'],
                       'SecurityOpt':['no-new-privileges:true'],'PidsLimit':48,'Memory':768*1024*1024,
-                      'NanoCpus':1000000000,'Tmpfs':{'/tmp':'rw'}},'Mounts':[]}])
+                      'NanoCpus':1000000000,'Tmpfs':{'/nightops-work':'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=65534,gid=65534'}},'Mounts':[]}])
             if args[:2]==['rm','-f']:return 'removed'
             raise AssertionError(args)
     class FakeProcess:
@@ -399,7 +400,7 @@ def test_preflight_needs_real_container_probe_receipt_before_admission(monkeypat
                 'User':'65534:65534','Env':[]},
                 'HostConfig':{'NetworkMode':'none','ReadonlyRootfs':True,'Privileged':False,'CapDrop':['ALL'],
                   'SecurityOpt':['no-new-privileges:true'],'PidsLimit':48,'Memory':768*1024*1024,
-                  'NanoCpus':1000000000,'Tmpfs':{'/tmp':'rw'}},'Mounts':[]}])
+                  'NanoCpus':1000000000,'Tmpfs':{'/nightops-work':'rw,nosuid,nodev,noexec,size=128m,mode=0700,uid=65534,gid=65534'}},'Mounts':[]}])
         if args[:2]==['start','-a']:return json.dumps(result[0])
         raise AssertionError(args)
     monkeypatch.setattr(jar,'_command',command)

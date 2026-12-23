@@ -21,7 +21,7 @@ export function tirionArgs(timeout) {
     '--output-schema-retries','0','--prompt-permission-mode','fail-on-ask','--deny-tool','*',
     '--no-subagents','--no-memory-auto-save','--in-process','--shell-sandbox','external',
     '--max-model-requests','1','--max-output-tokens','1024','--ephemeral','--timeout',String(timeout),
-    '--instructions-file','/tmp/nightops-instructions.txt',
+    '--instructions-file','/nightops-work/nightops-instructions.txt',
     '--build-provider-profile','nightops-gateway','--build-base-model','openai/gpt-oss-20b']
 }
 

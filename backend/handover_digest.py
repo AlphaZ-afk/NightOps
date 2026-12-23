@@ -4,8 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 IST = timezone(timedelta(hours=5, minutes=30))
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -300,18 +300,30 @@ def markdown(digest):
             + "\n\n## Needs you\n\n" + "\n".join("- " + line for line in digest["needs_you"]) + "\n")
 
 
+def read_envelope(stream):
+    limit = 2 * 1024 * 1024
+    raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Evidence envelope exceeds limit")
+    payload = json.loads(raw.decode("utf-8-sig"))
+    if (not isinstance(payload, dict) or "watch" not in payload or
+            set(payload) - {"watch", "repair", "recovery", "main"} or
+            any(value is not None and not isinstance(value, dict) for value in payload.values()) or
+            not isinstance(payload["watch"], dict)):
+        raise ValueError("Invalid evidence envelope")
+    return payload
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("watch", type=Path)
-    for name in ("repair", "recovery", "main"):
-        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--fixture", action="store_true")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args()
-    def read(path):
-        return json.loads(path.read_text(encoding="utf-8-sig")) if path else None
-    result = generate_digest(read(args.watch), repair=read(args.repair), recovery=read(args.recovery),
-                             main=read(args.main), fixture=args.fixture)
+    # Accept data only. The operator, not an agent-controlled argument, chooses
+    # which artifacts to pipe into stdin. Never open an arbitrary file path.
+    payload = read_envelope(sys.stdin.buffer)
+    result = generate_digest(payload["watch"], repair=payload.get("repair"), recovery=payload.get("recovery"),
+                             main=payload.get("main"), fixture=args.fixture)
     print(json.dumps(result, indent=2) if args.format == "json" else markdown(result), end="\n")
 
 
