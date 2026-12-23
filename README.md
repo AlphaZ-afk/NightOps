@@ -1,44 +1,77 @@
-# NightOps | Night Shift
+# NightOps
 
-A local, single-user TypeScript maintenance worker. It finds unused named imports, uses Omega Scanner and Planner agents to analyze and prioritize candidates, checks proposed edits with TypeScript, and asks an Omega Reviewer to evaluate the evidence. The operator can approve a patch for download. No commits, pushes, installs in the target checkout or merges are performed.
+**AI software reliability engineer for the Night Shift.** NightOps turns repository quality findings into an evidence-backed repair and handover workflow. Built for the WeMakeDevs Night Shift hackathon with Tirion, Omega and SonarQube Cloud.
 
-## Run locally
+## What the tools do together
 
-Use Node 24 and Python 3.13. From the project root in PowerShell run
+- **SonarQube Cloud:** supplies real repository findings and quality-gate results; those results drive the investigation.
+- **Omega:** coordinates scanning, prioritization, planning and repair review using distinct agent roles. Persisted checkpoints and timestamped events preserve completed work across supported restarts.
+- **Tirion:** used to develop NightOps and address real SonarQube findings. A guarded Tirion worker/proposal pilot is included; unrestricted live CLI execution is disabled pending isolation verification. The recorded Tirion repair and Omega run are separate evidence unless a live handoff is explicitly shown.
+- **Docker:** compares baseline and patched test outcomes in an isolated test container. Passing tests are not a substitute for independent review or a fresh Sonar quality gate.
+
+```mermaid
+flowchart LR
+  S[SonarQube findings] --> O[Omega scan and plan]
+  O --> P[Approved repair proposal]
+  T[Tirion development and targeted repair] -. guarded pilot .-> P
+  P --> D[Docker baseline and patch tests]
+  D --> R[Omega independent review]
+  R --> Q[Fresh Sonar analysis]
+  Q --> H[Human review and approved delivery]
+  O --> L[Durable run log and morning report]
+```
+
+## Start locally
+
+Requirements: Node.js 24, Python 3.13, Git, and Docker Desktop for Docker verification. Use a trusted repository only. This is a local single-user service; do not expose it publicly.
+
+From the checkout root in PowerShell:
 
 ```powershell
 npm.cmd install
 npm.cmd ci --prefix backend --ignore-scripts
 python -m pip install -r backend/requirements.txt
-npm.cmd run build
-.\NightShift.cmd
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Open http://127.0.0.1:8472/shift. On Linux use `python -m uvicorn server:app --app-dir backend --host 127.0.0.1 --port 8472` with environment variables set. Use one worker. Leave the machine awake. Closing the browser is fine. The ordinary chat and standalone HTML previews remain scripted demos. The served workspace links to Night Shift on port 8472.
+Configure the local `.env` using the example and backend documentation. Never commit credentials. For live free-tier Omega mode, set the appropriate Groq key, pinned supported model and the free-tier confirmations only after verifying your provider's billing protections. Use a private run directory outside the checkout; never reset shared quota state to retry an uncertain call.
 
-The default scan covers the local app directory. To use another trusted checkout, set NIGHTOPS_ROOT to its absolute source directory. Use a local private NIGHTOPS_RUNS directory outside OneDrive for sensitive projects. Never expose this unauthenticated service to the network. Do not point it at untrusted projects. TypeScript module resolution can read dependencies outside the selected root.
+Start the backend and frontend in separate terminals:
 
-## Two modes
+```powershell
+python -B start_workspace.py
+```
 
-- Scripted test runs the real scanner, compiler and Omega runtime with predetermined provider responses. No API key needed. It is not a live AI run.
-- Live scan uses the provider specified by OMEGA_MODEL. Copy .env.example to .env and set a vendor:model supported by your provider and Omega, and the matching key in the local file. For example, use an available OpenAI model and OPENAI_API_KEY. Do not commit credentials. Model calls can incur costs. Review provider privacy settings before sending any source metadata. The worker passes import declarations, paths, hashes, selected edits and compiler counts to the configured model. Model tools are disabled. Telemetry opt-outs are set in the worker. Validate outbound network policy before running live.
+```powershell
+npm.cmd run dev
+```
 
-Watch mode requires a live model. It scans immediately, then checks every 15 minutes until at least 6 hours and 1 minute after start. Agents run on changed candidates instead of billing repeatedly for identical input. Use a repository with actual ongoing maintenance work. Idle time and empty scans alone do not demonstrate six hours of agent work. Each cycle retains at most 40 candidates and selects at most 10. Only the latest eligible patch is offered. Review can wait until morning. A server interruption counts toward wall time, so use a separate uninterrupted watch for submission evidence.
+Open [NightOps workspace](http://127.0.0.1:3000/#workspace). Keep both terminals and the computer awake during an unattended watch. Choose a trusted repository and objective. Approve actions only after reviewing their proposed scope. For the repository's connection profile and repair settings, see [backend setup](backend/README.md) and [repair API](backend/REPAIR_API.md).
 
-## Evidence and recovery
+### Offline verification
 
-Each completed phase is stored in SQLite under backend/runs, along with UTC event logs exported as JSON Lines. The app manages persistence around Omega runAgent calls. In-flight work can repeat after interruption. No repository writes occur on retries. Pause and stop discard a pending result but do not cancel an already submitted provider call. After three failures the run stops. Logs include filenames and may contain sensitive data. Review before sharing.
+Run the offline test suite without provider credentials:
 
-Start a short run, wait until triage is saved, stop the process, then restart with the same settings and database. The restarted worker resumes the pending phase. Capture both processes and the history in the video. Use a separate live watch without intervening for the six-hour log. Download the log and report from /shift. A digest and per-file hashes prevent stale export approvals. Inspect the patch and run git apply --check relative to the chosen source folder before applying manually. Verification compares a fixed TypeScript compiler profile before and after, not the repository's own tests or a Sonar quality gate.
+```powershell
+python -m pytest -q backend -m "not docker_integration"
+```
 
-Run `python -m pytest -q backend/test_server.py`. The crash test deliberately exits a child process using a synthetic checkpoint. It does not substitute for the live recovery demo.
+The GitHub Actions backend workflow also verifies offline tests. Docker verification can be configured using the documented test image and snapshot allowlist. A scripted fixture demonstrates the workflow without a live AI call; it must not be presented as live execution.
 
-## Submission status
+## Evidence and safeguards
 
-[WeMakeDevs Night Shift](https://www.wemakedevs.org/hackathons/nightshift)
+- SQLite checkpoints and timestamped evidence exports capture observed actions and decisions. The six-hour watch is designed to monitor findings over time and avoid repeated identical model calls.
+- Uncertain provider calls are not blindly replayed. Unknown outcomes, quota limits and incomplete verification remain explicit blockers.
+- Repairs are restricted to trusted, permitted files; tests and review bind evidence to the actual patch. No automatic merge is enabled.
+- Review logs and reports for sensitive source metadata before making them public. Never publish API tokens.
 
-Development tools used include OpenAI Codex and Tirion. See [backend documentation](backend/README.md) for agent configuration and budgets. No live six-hour run or passing quality gate is claimed here.
+## Submission
 
-For CI, configure GitHub repository variables SONAR_PROJECT_KEY and SONAR_ORGANIZATION and the repository secret SONAR_TOKEN. Run the NightOps quality workflow on main.
+- [GitHub source](https://github.com/AlphaZ-afk/NightOps)
+- [SonarQube Cloud main branch](https://sonarcloud.io/dashboard?id=AlphaZ-afk_NightOps)
+- [Night Shift rules and judging](https://www.wemakedevs.org/hackathons/nightshift/rules)
+- Evidence: attach the final uninterrupted run log, current main-branch quality-gate result, genuine recovery recording, and demo video with the submitted project. Do not claim a passing gate, completed watch, or live handoff without those verified records.
 
+Development tools: Tirion and OpenAI Codex. Runtime agent framework: Omega. Code-quality platform: SonarQube Cloud.
 
+See LICENSE for project licensing.
