@@ -321,6 +321,9 @@ class TirionProposalExecutor:
             data = {'task': {'issue_id': task.issue_id, 'repair_instructions': task.repair_instructions,
                              'verification_requirements': list(task.verification_criteria)},
                     'sonar_issue': issue, 'target_file': target, 'source': source, 'source_sha256': digest}
+            prepare_source = getattr(self.transport, 'prepare_source', None)
+            if prepare_source is not None:
+                data['source'] = prepare_source(task, source)
             baseline = source
             rejected = (feedback or {}).get('rejected', [])
             if feedback is not None:
@@ -373,6 +376,11 @@ class TirionProposalExecutor:
                 if any(candidate_digest == entry['source_digest'] for entry in rejected):
                     raise RejectedCandidate(candidate_digest)
                 workspace.apply_proposal(target, proposal['original_text'], proposal['replacement_text'], digest)
+                bind_patch = getattr(self.transport, 'bind_patch', None)
+                if bind_patch is not None:
+                    patch = workspace.generate_patch()
+                    workspace.validate_patch(patch)
+                    bind_patch(execution_id, hashlib.sha256(patch).hexdigest(), candidate_digest)
                 self._explanations[execution_id] = {'repair_explanation': proposal['repair_explanation'],
                                                     'expected_outcome': proposal['expected_outcome']}
                 return candidate_digest

@@ -6,6 +6,8 @@ it as a context manager. Only the Cloud issues search endpoint is contacted.
 """
 from __future__ import annotations
 
+import re
+
 import httpx
 
 
@@ -35,6 +37,26 @@ class SonarClient:
 
     def __exit__(self, *args):
         self.close()
+
+    def fetch_latest_analysis_revision(self, project_key: str, *, branch: str = 'main') -> str:
+        if not isinstance(project_key, str) or not project_key.strip() or branch != 'main':
+            raise ValueError('A trusted main project is required')
+        try:
+            response = self._client.get('/api/project_analyses/search', params={'project': project_key, 'branch': branch, 'ps': 1})
+        except httpx.RequestError:
+            raise SonarError('SonarQube Cloud analysis request failed') from None
+        if not response.is_success:
+            raise SonarError('SonarQube Cloud returned an HTTP error', status_code=response.status_code)
+        try:
+            analyses = response.json()['analyses']
+            if not isinstance(analyses, list) or len(analyses) != 1:
+                raise ValueError()
+            revision = analyses[0]['revision']
+            if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision):
+                raise ValueError()
+            return revision
+        except (ValueError, KeyError, TypeError):
+            raise SonarError('Invalid SonarQube analysis revision') from None
 
     def fetch_quality_gate(self, project_key: str, *, branch: str | None = None) -> dict:
         if not isinstance(project_key, str) or not project_key.strip():

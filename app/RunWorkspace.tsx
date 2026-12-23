@@ -11,7 +11,7 @@ type Run={id:string,mode:string,source:string,phase:string,model:string,cycle:nu
 type Feed={runs:Run[],root:string,model:string}
 type DemoEvent={sequence:number,at:string,event:string,details:Record<string,unknown>}
 type Demo={id:string,mode:string,created_at:string,active:boolean,interrupted:boolean,error?:string,job?:{state:string,created_at:string,updated_at:string,verification_evidence?:Record<string,any>},events:DemoEvent[],report?:{patch?:string,free_tier_status?:unknown,dispatch_error?:unknown,finding?:{message?:string}}}
-type RealRepair={id:string,run_id:string,issue_id:string,base_commit:string,created_at:string,active:boolean,error?:string,patch?:string,events:DemoEvent[],job:{state:string,patch_digest?:string,execution_id?:string,task?:{repair_instructions?:string,verification_criteria?:string[]},verification_evidence?:Record<string,any>}}
+type RealRepair={id:string,run_id:string,issue_id:string,base_commit:string,created_at:string,active:boolean,error?:string,patch?:string,sonar_analysis_revision?:string,tirion_delegation?:{status:string,receipt?:{omega_session_id?:string,patch_sha256?:string}},events:DemoEvent[],job:{state:string,patch_digest?:string,execution_id?:string,task?:{repair_instructions?:string,verification_criteria?:string[]},verification_evidence?:Record<string,any>}}
 const terminal=new Set(['complete','approved','declined','failed','stopped'])
 const label=(value:string)=>value.replaceAll('_',' ')
 function title(r:Run){return r.source==='sonarqube'?'SonarQube issue plan':'TypeScript import audit'}
@@ -168,6 +168,13 @@ export default function RunWorkspace(){
    catch(e){warn(e instanceof Error?e.message:'Real repair could not start; check history before retrying.')}
    finally{lock(false)}
  }
+ async function cancelReal(){
+   if(!repair||busy||!window.confirm('Cancel the active repair? An uncertain billed request will not be replayed.'))return
+   lock(true);warn('')
+   try{const next:RealRepair=await request('real-repairs/'+repair.id+'/cancel',{});setRepairs(old=>old.map(item=>item.id===next.id?next:item))}
+   catch(e){warn(e instanceof Error?e.message:'Cancellation could not be confirmed.')}
+   finally{lock(false)}
+ }
  async function decideReal(approve:boolean){
    if(!repair||busy||!window.confirm(approve?'Approve this exact verified patch for delivery? This does not modify your checkout.':'Reject this repair?'))return
    lock(true);warn('')
@@ -258,7 +265,9 @@ export default function RunWorkspace(){
      <h2>{label(repair.job.state)}</h2>
      {repair.error&&<p role="alert">{repair.error}</p>}
      {!repair.active&&['queued','preparing','running','verifying'].includes(repair.job.state)&&<p role="alert">This checkpoint is not active in this server. It will not be dispatched again automatically.</p>}
-     <p>SonarQube analysis revision has not been independently verified. The original checkout is not patched.</p>
+     <p>SonarQube analysis revision: {repair.sonar_analysis_revision&&repair.sonar_analysis_revision!=='unverified'?repair.sonar_analysis_revision:'not independently verified'}. The original checkout is not patched.</p>
+     {repair.tirion_delegation&&<p>Omega to Tirion delegation: {label(repair.tirion_delegation.status)}. {repair.tirion_delegation.receipt?.omega_session_id||'No completed session receipt'}</p>}
+     {repair.active&&<button type="button" disabled={busy} onClick={()=>void cancelReal()}>Cancel active repair</button>}
      {repair.job.task?.repair_instructions&&<p>Repair instructions · {repair.job.task.repair_instructions}</p>}
      {repair.job.task?.verification_criteria?.map(item=><p key={item}>Verification criterion · {item}</p>)}
      <div className="nr-panel"><h2>Verification</h2>
@@ -329,10 +338,10 @@ export default function RunWorkspace(){
        <strong>{t.file||'No file'}{t.line?' · line '+t.line:''}</strong><span>{t.severity||'Severity unavailable'} · {t.rule||'Rule unavailable'}</span>
        <p>{t.message}</p>{t.repair_instructions&&<p>Repair instructions · {t.repair_instructions}</p>}
        {t.verification?.map(v=><p key={v}>Verification · {v}</p>)}
-       {run.investigations?.filter(x=>x.issue_id===t.issue_id).map(x=><p key={x.base_commit}>Local source validated at {x.base_commit}. Sonar analysis revision is not verified.</p>)}
+       {run.investigations?.filter(x=>x.issue_id===t.issue_id).map(x=><p key={x.base_commit}>Local source validated at {x.base_commit}. Sonar analysis revision: {x.sonar_revision==='unverified'?'not verified':x.sonar_revision}.</p>)}
        <button disabled={busy||!online} onClick={()=>investigate(t.issue_id)}>Validate local source</button>
        <button disabled={busy||!online} onClick={()=>submitRepair(t.issue_id)}>Submit repair job</button>
-       <button disabled={busy||!online||!run.free_tier_plan?.issue_ids.includes(t.issue_id)} onClick={()=>startRealRepair(t.issue_id)}>Start real repair</button>
+       <button disabled={busy||!online||!run.free_tier_plan?.issue_ids.includes(t.issue_id)} onClick={()=>void startRealRepair(t.issue_id)}>{t.file==='backend/shift.html'&&t.rule==='css:S4649'?'Start guarded Tirion repair':'Start real repair'}</button>
      </div>)}</div>}
      {run.diff&&<Diff text={run.diff}/>}
      {run.phase==='approval'&&<div className="nr-panel"><p>Allow download of this exact patch? Repository files stay unchanged.</p><div className="nr-line">{actions(['approve','decline'])}</div></div>}
