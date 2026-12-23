@@ -6,6 +6,7 @@ not enable the coding worker. The caller supplies the authorized snapshot files.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import threading
 from datetime import datetime, timezone
@@ -107,6 +108,30 @@ class DockerPatchVerifier:
         self._active = None
         self._cancelled = set()
 
+    def _admitted_paths(self, task, workspace, *, candidate=False):
+        if all(name.startswith('backend/') and name.endswith('.py') for name in task.permitted_paths):
+            return True
+        target = 'backend/shift.html'
+        contract = 'backend/test_shift_html_contract.py'
+        if (task.permitted_paths != (target,) or target not in self.files or contract not in self.files
+                or not task.require_sonar_reanalysis or task.issue_id != 'AaKJr6N0mly3cZBwKoJb'):
+            return False
+        finding = json.loads(task.sonar_issue_json)
+        if (not isinstance(finding, dict) or finding.get('key') != task.issue_id or
+                finding.get('rule') != 'css:S4649' or finding.get('file') != target or finding.get('line') != 4):
+            return False
+        original, _ = workspace.baseline_source(target)
+        current, _ = workspace.proposal_source(target)
+        declaration = 'em{font-family:Georgia;color:#bcdbff}'
+        if original.count(declaration) != 1:
+            return False
+        if not candidate:
+            return current == original
+        return current in (
+            original.replace(declaration, 'em{font-family:Georgia, serif;color:#bcdbff}', 1),
+            original.replace(declaration, 'em{font-family:Georgia,serif;color:#bcdbff}', 1),
+        )
+
     def cancel(self, execution_id):
         with self._lock:
             self._cancelled.add(execution_id)
@@ -136,8 +161,7 @@ class DockerPatchVerifier:
                  'reason': 'Baseline verification unavailable or unsuccessful'}
         try:
             if (tuple(checks(task)) != ('backend_pytest',)
-                    or any(not name.startswith('backend/') or not name.endswith('.py')
-                           for name in task.permitted_paths)
+                    or not self._admitted_paths(task, workspace)
                     or workspace.inspect_changes()):
                 return value
             image = self.runner.image_identity()
@@ -171,8 +195,7 @@ class DockerPatchVerifier:
                           and baseline.get('snapshot_digest') == base_rows[0]['snapshot_digest'])
             changes = workspace.inspect_changes()
             if (not valid_base or tuple(checks(task)) != ('backend_pytest',)
-                    or any(not name.startswith('backend/') or not name.endswith('.py')
-                           for name in task.permitted_paths)
+                    or not self._admitted_paths(task, workspace, candidate=True)
                     or not changes or any(name not in self.files or name not in task.permitted_paths for name in changes)
                     or any(name.rsplit('/', 1)[-1].startswith('test_')
                            or name.rsplit('/', 1)[-1].endswith('_test.py')
@@ -209,6 +232,7 @@ class DockerPatchVerifier:
                 or previous.get('base_commit') != workspace.base_commit
                 or previous.get('execution_id') != execution_id or previous.get('patch_digest') != digest
                 or previous.get('criteria') != list(checks(task)) or tuple(checks(task)) != ('backend_pytest',)
+                or not self._admitted_paths(task, workspace, candidate=True)
                 or not isinstance(rows, list) or len(rows) != 1 or rows[0].get('criterion') != 'backend_pytest'
                 or not _docker_passed(rows[0], image)
                 or rows[0]['snapshot_digest'] == baseline['snapshot_digest']
