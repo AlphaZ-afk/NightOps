@@ -63,7 +63,7 @@
 .empty .nr-dock{margin-bottom:auto;padding-bottom:clamp(52px,11vh,132px)}
 .nr-prompt{background:linear-gradient(125deg,#172440f7,#0d1831f5);border:1px solid #bbd1ff40;box-shadow:0 18px 60px #02072142,inset 0 1px #ffffff09;border-radius:27px;padding:19px 15px 13px;transition:border-color .3s,box-shadow .3s}
 .nr-prompt:focus-within{border-color:#93baff99;box-shadow:0 10px 52px #336acc24,0 0 0 3px #91baff0c}
-.nr .nr-prompt textarea{display:block;resize:none;width:100%;background:transparent;border:0;outline:none;padding:0 7px;line-height:1.55;font:inherit;font-size:17px;color:white;min-height:56px;max-height:16vh;field-sizing:content}
+.nr .nr-prompt textarea{display:block;resize:none;width:100%;background:transparent;border:0;outline:none;padding:0 7px;font:inherit;line-height:1.55;font-size:17px;color:white;min-height:56px;max-height:16vh;field-sizing:content}
 .nr-prompt textarea::placeholder{color:#a6b5cf}
 .nr-tools,.nr-hints,.nr-agent{display:flex;align-items:center;gap:10px}
 .nr .nr-tools>button{padding:7px 9px;font-size:13px}

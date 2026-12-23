@@ -318,3 +318,13 @@ def test_docker_reports_real_test_failure(tmp_path):
     assert result['exit_code'] == 1
     assert '1 failed' in result['output']
     assert result['cleanup_ok']
+
+@pytest.mark.parametrize('text,expected', [
+    ('abc3 passed, 1 failed in 5s', '3 passed, 1 failed'),
+    ('99 skipped, 3 warnings in 4s', '99 skipped, 3 warnings'),
+    ('123 passedx in 1s', 'Test output withheld; no pytest summary captured.'),
+    ('2 passed in 1s\n' + '3' * 60000 + ' in 2s', '2 passed'),
+    ('0 errors in 1s\n2 xfailed, 1 xpassed in 2s', '2 xfailed, 1 xpassed'),
+], ids=['letter-boundary', 'skipped-warnings', 'status-boundary', 'long-decimal-run', 'xfail-xpass'])
+def test_decimal_summary_boundary(text, expected):
+    assert runner._sanitized_output(text.encode()) == expected

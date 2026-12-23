@@ -131,7 +131,7 @@ export default function RunWorkspace(){
      }catch{if(!closed&&v===version.current)connect('Disconnected')}
      if(!closed)timer=setTimeout(sync,document.hidden?9000:2500)
    }
-   sync();return ()=>{closed=true;clearTimeout(timer)}
+   void sync();return ()=>{closed=true;clearTimeout(timer)}
  },[])
  function view(id=''){chooseRun(id);chooseDemo('');chooseRepair('');open(null);warn('');show(false);ask(false);toggle(false);write('');useLive(false)}
  async function startDemo(mode:'offline'|'live'){
@@ -203,9 +203,9 @@ export default function RunWorkspace(){
      view();open(data)
    }catch{warn('Choose a NightOps repair morning-report.json under 4 MB.')}
  }
- const actions=(items:string[])=>items.map(a=><button key={a} disabled={!online||busy} onClick={()=>send(a)}>{a==='approve'?'Approve download':a}</button>)
+ const actions=(items:string[])=>items.map(a=><button key={a} disabled={!online||busy} onClick={()=>void send(a)}>{a==='approve'?'Approve download':a}</button>)
  const composer=<div className="nr-dock">
-   <form className="nr-prompt" onSubmit={e=>{e.preventDefault();toggle(false);send()}}>
+   <form className="nr-prompt" onSubmit={e=>{e.preventDefault();toggle(false);void send()}}>
      <textarea ref={input} rows={2} maxLength={500} aria-label="Describe a check" disabled={busy}
        placeholder={viewing?'Start another check…':'Ask NightOps to check your code…'} value={draft}
        onChange={e=>{write(e.target.value);ask(false);warn('')}}
@@ -218,7 +218,7 @@ export default function RunWorkspace(){
        </div>}
        <div className="spacer"/>
        {matched&&<small>{sonarqube?'SonarQube plan':'Import scan'}</small>}
-       <button className="nr-go" aria-label={confirm?'Confirm run':'Start run'} disabled={!online||busy||!draft.trim()}>{busy?<LoaderCircle className="nr-spin"/>:confirm?'Confirm':<ArrowUp/>}</button>
+       <button type="submit" className="nr-go" aria-label={confirm?'Confirm run':'Start run'} disabled={!online||busy||!draft.trim()}>{busy?<LoaderCircle className="nr-spin"/>:confirm?'Confirm':<ArrowUp/>}</button>
      </div>
      {confirm&&<p role="status">{sonarqube&&'Fetch issues from SonarQube Cloud. '}{live&&'Send code context to '+(feed.model||'Groq')+'. Up to four calls. Charges may apply.'} <button type="button" onClick={()=>ask(false)}>Cancel</button></p>}
    </form>
@@ -237,7 +237,7 @@ export default function RunWorkspace(){
      <a href="#overview"><Moon fill="currentColor"/>NightOps</a>
      <div className="spacer"/><small className={online?'nr-online':''}>{online?'Connected':network}</small>
      <button aria-label="Open repair report" title="Open repair report" disabled={busy} onClick={()=>file.current?.click()}><Upload/></button>
-     <input hidden ref={file} type="file" accept=".json" onChange={e=>{load(e.target.files?.[0]);e.target.value=''}}/>
+     <input hidden ref={file} type="file" accept=".json" onChange={e=>{void load(e.target.files?.[0]);e.target.value=''}}/>
      <button aria-label="New run" title="New run" className="fresh" disabled={busy} onClick={()=>view()}><SquarePen/></button>
    </div>
    {(drawer||settings)&&<button className="nr-shade" aria-label="Dismiss" onClick={()=>{show(false);toggle(false)}}/>}

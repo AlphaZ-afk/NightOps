@@ -1,4 +1,5 @@
 import asyncio, os, subprocess, sys, time
+from contextlib import nullcontext
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,31 @@ def isolated(tmp_path,monkeypatch):
 
 def start():
     return asyncio.run(s.start(s.Start(mode="fixture")))
+
+@pytest.mark.parametrize("early_exit", [False, True])
+def test_lifespan_cancels_and_awaits_worker(monkeypatch, early_exit):
+    async def exercise():
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def worker():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                stopped.set()
+
+        monkeypatch.setattr(s, "worker", worker)
+        with pytest.raises(RuntimeError, match="early exit") if early_exit else nullcontext():
+            async with s.lifespan(s.app):
+                await started.wait()
+                if early_exit:
+                    raise RuntimeError("early exit")
+        assert stopped.is_set()
+
+    asyncio.run(exercise())
+
 
 def test_repair_job_endpoints_offline(tmp_path, monkeypatch):
     from worker_orchestrator import WorkerOrchestrator

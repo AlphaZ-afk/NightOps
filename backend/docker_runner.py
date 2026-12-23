@@ -27,7 +27,18 @@ MAX_FILES = 5000
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _ALLOWED_SUFFIXES = {'.py', '.js', '.mjs', '.cjs', '.json', '.html', '.css', '.txt', '.toml', '.ini', '.cfg'}
 _FORBIDDEN = {'node_modules', '.git', '.env', 'credentials', 'credential', 'secrets', 'secret', '__pycache__'}
-_SUMMARY = re.compile(r'(?<!\d)(\d+) (passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings)\b')
+_STATUS = re.compile(r' (passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings)\b')
+
+
+def _summary_counts(line):
+    # Inspect each decimal run once, including counts preceded by a letter.
+    for match in _STATUS.finditer(line):
+        end = start = match.start()
+        while start and line[start - 1].isdecimal():
+            start -= 1
+        if start != end:
+            yield line[start:end], match[1]
+
 _FIXTURE_CASES = ('bool_true', 'bool_false', 'none', 'zero', 'one', 'two', 'empty_string', 'nonempty_string')
 _SAFE_SUMMARY = re.compile(r'\d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings)(?:, \d+ (?:passed|failed|error|errors|skipped|xfailed|xpassed|warning|warnings))*(?:; failed fixture cases: (?:bool_true|bool_false|none|zero|one|two|empty_string|nonempty_string)(?:, (?:bool_true|bool_false|none|zero|one|two|empty_string|nonempty_string))*)?')
 
@@ -127,10 +138,13 @@ def build_snapshot(repository, files, destination):
 def _sanitized_output(data):
     """Keep only numeric pytest summary counts, never arbitrary test output."""
     text = data.decode('utf-8', errors='replace')
-    lines = [line for line in text.splitlines() if ' in ' in line and _SUMMARY.search(line)]
-    if not lines:
+    for line in reversed(text.splitlines()):
+        if ' in ' in line:
+            counts = list(_summary_counts(line))
+            if counts:
+                break
+    else:
         return 'Test output withheld; no pytest summary captured.'
-    counts = _SUMMARY.findall(lines[-1])
     summary = ', '.join(f'{number} {kind}' for number, kind in counts) or 'Test output withheld.'
     # Only server-owned fixture case names are released; all arbitrary pytest
     # messages, values, paths and source snippets remain withheld.

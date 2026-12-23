@@ -8,7 +8,7 @@
 .studio button{border-radius:12px;padding:10px 13px;color:#d4e4ff;background:transparent}
 .studio button:hover{background:#aecfff19;color:white}
 .studio button:focus-visible,.studio a:focus-visible{outline:2px solid #b4dcff}
-.studio small{font:12px/1.6 inherit;color:#a9bddf}
+.studio small{color:#a9bddf}
 .topline{padding:14px 24px;gap:13px;z-index:2}
 .topline a{font-weight:600;font-size:18px;letter-spacing:-.5px}
 .topline a svg{width:22px;height:22px;filter:drop-shadow(0 0 9px #91bfff88)}
@@ -26,7 +26,7 @@
 .composer textarea{background:none;resize:none;width:100%;outline:none;color:white;font:inherit;font-size:16px;line-height:1.6;padding:0 4px}
 .composer textarea::placeholder{color:#b1c5e4}
 .controls{margin-top:12px;flex-wrap:wrap}
-.controls label,.controls span{margin:0;letter-spacing:0;text-transform:none;font:13px inherit;color:#d1e2ff;font-family:inherit;font-size:13px;gap:6px}
+.controls label,.controls span{margin:0;letter-spacing:0;text-transform:none;color:#d1e2ff;font-family:inherit;font-size:13px;gap:6px}
 .controls label{background:#8cbaff10;padding:6px 10px;border-radius:10px;border:1px solid var(--edge)}
 .controls select{background:transparent;border:0;font:inherit;padding:0;color:inherit;cursor:pointer}
 .controls option{background:#102348}

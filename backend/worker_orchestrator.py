@@ -183,7 +183,11 @@ def _candidate_record(result, outcome, source_digest, digest, base, execution_id
     else:
         return None
     counts, _, cases = correction_summary(row.get('output')).partition('; failed fixture cases: ')
-    numbers = {key: int(n) for n, key in re.findall(r'([0-9]+) (passed|failed)\b', counts)}
+    numbers = {}
+    for pair in counts.split(', '):
+        number, _, key = pair.partition(' ')
+        if key in ('passed', 'failed') and number.isascii() and number.isdecimal():
+            numbers[key] = int(number)
     return {'execution_id': execution_id, 'base_commit': base, 'source_digest': source_digest,
             'patch_digest': digest, 'status': status, 'passed': numbers.get('passed', 0),
             'failed': numbers.get('failed', 0), 'failed_cases': cases.split(', ') if cases else []}

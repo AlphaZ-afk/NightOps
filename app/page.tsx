@@ -135,7 +135,7 @@ function Workspace({review}:{review:boolean}){
  {r.notes.map((entry,n)=><div key={n} className={entry.user?'bubble':'answer'}>{entry.text}</div>)}
  <div ref={end}/></div>
  {composer}</>}
- {history&&<div className="overlay" onClick={()=>show(false)}><motion.div className="archives" initial={{x:-60}} animate={{x:0}} onClick={e=>e.stopPropagation()}>
+ {history&&<div className="overlay"><button type="button" aria-label="Dismiss history" style={{position:"absolute",inset:0,width:"100%",height:"100%",background:"transparent"}} onClick={()=>show(false)}/><motion.div className="archives" initial={{x:-60}} animate={{x:0}} style={{position:"relative"}}>
  <h2>Task history<button aria-label="Close" onClick={()=>show(false)}><X/></button></h2>
  <button onClick={()=>open('')}><SquarePen/>New task</button>
  {runs.map(v=><button key={v.id} onClick={()=>open(v.id)}><div><b>{v.task}</b><small>{repos[v.repo]} · {status(v)}</small></div></button>)}

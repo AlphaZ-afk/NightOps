@@ -38,7 +38,7 @@ article>button{align-self:flex-start}
 h1{font-size:clamp(26px,2.45vw,40px);line-height:1.17;letter-spacing:-.045em;font-weight:540;margin:13px 0}
 .hero small,.intro small{font-size:14px}
 .status{display:flex;color:#bbc6be;margin-bottom:-8px}
-.status small{letter-spacing:0;text-transform:none;font:12px Geist,Arial}
+.status small{letter-spacing:0;text-transform:none;font:12px Geist,Arial,sans-serif}
 u{width:7px;height:7px;border-radius:100%;background:var(--lime);box-shadow:0 0 0 4px #a3e63515;animation:pulse 2s infinite}
 @keyframes pulse{50%{box-shadow:0 0 0 6px #a3e63505}}
 section,.card,.pipeline{background:#101418;border:1px solid var(--line);border-radius:12px;overflow:hidden;min-width:0}
@@ -60,7 +60,7 @@ i{width:28px;height:28px;border-radius:7px;display:grid;place-items:center;backg
 code{font-size:12px}
 .fleet b{min-width:68px}
 .fleet small{font-size:12px}
-em{font:500 11px Geist,Arial;color:#78ddae;background:#143026;border-radius:5px;padding:5px 8px;white-space:nowrap}
+em{font:500 11px Geist,Arial,sans-serif;color:#78ddae;background:#143026;border-radius:5px;padding:5px 8px;white-space:nowrap}
 nav em,.fleet:nth-last-child(-n+2) em{background:#20272d;color:#b0bac0}
 .pr span{width:16%}.pr b,.task div{flex:1}.pr>svg:first-child{color:#ab94ec}
 .grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}

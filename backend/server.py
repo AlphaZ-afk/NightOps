@@ -375,9 +375,11 @@ async def lifespan(app):
         elif j["phase"] not in TERMINAL|{"approval"} and not j["paused"]:
             record(j,"Server restart · resuming checkpoint "+j["phase"])
     task=asyncio.create_task(worker())
-    yield
-    task.cancel()
-    await asyncio.gather(task,return_exceptions=True)
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
 
 app=FastAPI(lifespan=lifespan)
 @app.middleware("http")
