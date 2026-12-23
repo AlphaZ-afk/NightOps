@@ -30,10 +30,11 @@ def is_admitted_html(issue):
             and issue.get('file')==TARGET and issue.get('line')==4)
 
 
-def make_dispatch(request, *, base_commit, source_sha256, timeout):
+def make_dispatch(request, *, base_commit, source_sha256, plan_run_id, plan_sha256, timeout):
     if (not isinstance(request,dict) or not re.fullmatch('[0-9a-f]{32}',request.get('execution_id',''))
             or not re.fullmatch('[0-9a-f]{40}',base_commit)
             or not re.fullmatch('[0-9a-f]{64}',source_sha256)
+            or not re.fullmatch('[0-9a-f]{32}',plan_run_id) or not re.fullmatch('[0-9a-f]{64}',plan_sha256)
             or type(timeout) is not int or not 1<=timeout<=180):
         raise BoundaryRefusal('Invalid dispatch identity')
     prompt=request.get('prompt')
@@ -50,7 +51,8 @@ def make_dispatch(request, *, base_commit, source_sha256, timeout):
     except (KeyError,ValueError,IndexError,TypeError):
         raise BoundaryRefusal('Finding, source or policy mismatch') from None
     admission={'execution_id':request['execution_id'],'base_commit':base_commit,'target':TARGET,
-               'source_sha256':source_sha256,'issue_id':ISSUE,'mode':'live'}
+               'source_sha256':source_sha256,'issue_id':ISSUE,'mode':'live',
+               'plan_run_id':plan_run_id,'plan_sha256':plan_sha256}
     return dict(admission,prompt=prompt,timeout=timeout),dict(admission,prompt_sha256=digest(prompt))
 
 
@@ -65,9 +67,10 @@ def valid_html_replacement(proposal,source):
 
 
 class OmegaTirionTransport:
-    def __init__(self,directory,base_commit,source_sha256,budget,boundary=None):
+    def __init__(self,directory,base_commit,source_sha256,budget,*,plan_run_id,plan_sha256,boundary=None):
         self.directory=Path(directory).resolve(strict=True)
         self.base_commit=base_commit;self.source_sha256=source_sha256;self.budget=budget
+        self.plan_run_id=plan_run_id;self.plan_sha256=plan_sha256
         self.database=self.directory/'tirion_dispatch.sqlite'
         self._lock=threading.Lock();self._active={}
         if boundary is None:
@@ -128,7 +131,7 @@ class OmegaTirionTransport:
     def propose(self,request,*,timeout,cancellation_event):
         try:
             dispatch,admission=make_dispatch(request,base_commit=self.base_commit,
-                source_sha256=self.source_sha256,timeout=timeout)
+                source_sha256=self.source_sha256,plan_run_id=self.plan_run_id,plan_sha256=self.plan_sha256,timeout=timeout)
             if cancellation_event.is_set():raise BoundaryRefusal('Cancelled')
             # No reservation or persistent dispatch before actual sandbox preflight.
             self.boundary.preflight()

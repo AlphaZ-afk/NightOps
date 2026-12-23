@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {delegateTirion,tirionArgs} from './omega_tirion_supervision.mjs'
 const request={execution_id:'a'.repeat(32),source_sha256:'b'.repeat(64),base_commit:'c'.repeat(40),
-  target:'backend/shift.html',issue_id:'fixture',mode:'fixture',prompt:'Offline fixture - no provider call',timeout:10}
+  target:'backend/shift.html',issue_id:'fixture',plan_run_id:'d'.repeat(32),plan_sha256:'e'.repeat(64),mode:'fixture',prompt:'Offline fixture - no provider call',timeout:10}
 
 test('actual Omega supervisor records one offline fixture delegation and refuses replay',async()=>{
   const dir=await mkdtemp(join(tmpdir(),'omega-tirion-fixture-'))

@@ -27,7 +27,7 @@ export function tirionArgs(timeout) {
 
 export function validateDispatch(request) {
   if (!request || !ID.test(request.execution_id) || !SHA.test(request.source_sha256) ||
-      !COMMIT.test(request.base_commit) || request.target !== 'backend/shift.html' ||
+      !COMMIT.test(request.base_commit) || !ID.test(request.plan_run_id) || !SHA.test(request.plan_sha256) || request.target !== 'backend/shift.html' ||
       !bounded(request.issue_id, 256) || !request.issue_id ||
       !bounded(request.prompt, 16000) || !request.prompt ||
       !['fixture','live'].includes(request.mode) ||
@@ -35,6 +35,7 @@ export function validateDispatch(request) {
     throw Error('invalid delegated repair dispatch')
   return {execution_id:request.execution_id,base_commit:request.base_commit,target:request.target,
     source_sha256:request.source_sha256,issue_id:request.issue_id,mode:request.mode,
+    plan_run_id:request.plan_run_id,plan_sha256:request.plan_sha256,
     prompt_sha256:sha(request.prompt)}
 }
 
@@ -56,7 +57,7 @@ export async function delegateTirion(request, sandbox, storePath) {
       allowedTools:[],description:'Single validated source replacement; all tools denied'}
     const started = await supervisor.start({task:'Repair admitted Sonar finding',profile,sandbox,
       stdin:request.prompt,timeoutMs:request.timeout*1000,traceValueFree:true,previewChars:32,
-      metadata:admission,parent:{runId:request.execution_id,agentId:'nightops-omega-planner'}})
+      metadata:admission,parent:{runId:request.plan_run_id,workflowRunId:request.execution_id,agentId:'nightops-omega-planner'}})
     const done = await supervisor.wait(started.id)
     const result = done.result
     if (done.status !== 'succeeded' || !result || result.exitCode !== 0 || result.cancelled ||

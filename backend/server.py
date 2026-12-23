@@ -733,6 +733,8 @@ def planned_repair(body):
             raise ValueError('Invalid allowlist')
         if not isinstance(name, str) or name not in allowlist:
             raise ValueError('File not explicitly allowed')
+        if os.getenv('NIGHTOPS_TIRION_INTEGRATION') == '1' and name != TIRION_TARGET:
+            raise ValueError('Guarded integration admits only the specific HTML finding')
         if not isinstance(item.get('verification'), list):
             raise ValueError('Invalid verification criteria')
         # This policy is based solely on the server-validated path, never issue text.
@@ -935,7 +937,13 @@ def real_orchestrator(directory, state, *, execute=False):
     if state.get('target_file') == TIRION_TARGET:
         if os.getenv('NIGHTOPS_TIRION_INTEGRATION') != '1':
             raise WorkerDisabledError('Guarded Tirion integration disabled')
-        transport = OmegaTirionTransport(directory, state['base_commit'], state['source_sha256'], budget)
+        persisted_plan = get(state['run_id']).get('free_tier_plan') or {}
+        plan_sha256 = hashlib.sha256(json.dumps(persisted_plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if (state.get('plan_sha256') != plan_sha256 or state['issue_id'] not in persisted_plan.get('issue_ids', [])
+                or state['base_commit'] != persisted_plan.get('base_commit')):
+            raise WorkerDisabledError('Persisted Omega plan changed before Tirion delegation')
+        transport = OmegaTirionTransport(directory, state['base_commit'], state['source_sha256'], budget,
+                                       plan_run_id=state['run_id'], plan_sha256=plan_sha256)
     else:
         transport = OmegaProposalTransport(directory / 'proposal_calls.sqlite', budget, preserve_review=True)
     def workspace(task):
@@ -1030,6 +1038,7 @@ def start_real_repair(body: RealRepairStart):
     state = {'run_id': body.run_id, 'issue_id': body.issue_id, 'repository': str(root),
              'base_commit': observation['base_commit'], 'source_sha256': observation['source_sha256'],
              'target_file': task.permitted_paths[0], 'sonar_revision': observation.get('sonar_revision'),
+             'plan_sha256': hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
              'snapshot_files': files, 'created_at': now()}
     worker = real_orchestrator(directory, state)
     state['job_id'] = worker.submit(task, run_id=body.run_id)
@@ -1060,7 +1069,9 @@ def real_snapshot(uid):
         active = uid in REAL_ACTIVE
     error = demo_file(directory, 'error.json')
     delegation = read_delegation(directory, job.get('execution_id')) if state.get('target_file') == TIRION_TARGET else None
-    if delegation and job.get('patch_digest') and (delegation.get('receipt') or {}).get('patch_sha256') != job['patch_digest']:
+    if state.get('target_file') == TIRION_TARGET and job.get('patch_digest') and (not delegation or delegation.get('status') != 'completed'
+            or (delegation.get('receipt') or {}).get('patch_sha256') != job['patch_digest']
+            or (delegation.get('receipt') or {}).get('admission', {}).get('plan_sha256') != state.get('plan_sha256')):
         raise HTTPException(409, 'Delegation receipt does not match verified repair patch')
     return {'id': uid, 'run_id': state['run_id'], 'issue_id': state['issue_id'],
             'base_commit': state['base_commit'], 'created_at': state['created_at'],
@@ -1197,4 +1208,3 @@ def repair_patch(job_id: str):
 async def shift():
     return FileResponse(BASE/"shift.html")
 app.mount("/",StaticFiles(directory=BASE.parent/"out",html=True,check_dir=False))
-

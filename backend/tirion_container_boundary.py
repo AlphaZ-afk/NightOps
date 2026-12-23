@@ -170,7 +170,7 @@ def validate_provider_request(data, limit):
                 or not isinstance(message.get('content'),str) or set(message)-{'role','content','name'}):
             raise BoundaryRefusal('Unexpected model message')
     maximum=data.get('max_completion_tokens',data.get('max_tokens',1024))
-    if type(maximum) is not int or not 1<=maximum<=1024:
+    if ('max_completion_tokens' in data and 'max_tokens' in data) or type(maximum) is not int or not 1<=maximum<=1024:
         raise BoundaryRefusal('Output budget refused')
     # Bytes are a conservative upper bound for token reservation. No optimistic
     # token guess may bypass the already constrained shared free-tier ledger.

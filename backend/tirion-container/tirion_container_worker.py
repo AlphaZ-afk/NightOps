@@ -1,5 +1,6 @@
 """Inside the no-network, no-mount Tirion worker container."""
 import base64
+import errno
 import http.server
 import json
 import os
@@ -144,8 +145,8 @@ def conformance_probe():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(.5)
         try:
-            if probe.connect_ex(('192.0.2.1',443)) == 0:
-                raise RuntimeError('Unexpected network access')
+            if probe.connect_ex(('192.0.2.1',443)) not in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EACCES, errno.EPERM):
+                raise RuntimeError('Network isolation not established')
         except TimeoutError:
             raise RuntimeError('Network isolation not established') from None
     version = subprocess.run(['/usr/local/bin/tirion','--version'],capture_output=True,timeout=10,check=True)

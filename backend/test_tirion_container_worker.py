@@ -119,7 +119,7 @@ def test_conformance_probe_requires_exact_cli_version_and_unreachable_test_netwo
         def __enter__(self):return self
         def __exit__(self,*args):pass
         def settimeout(self,timeout):assert timeout==.5
-        def connect_ex(self,address):assert address==('192.0.2.1',443);return 101
+        def connect_ex(self,address):assert address==('192.0.2.1',443);return worker.errno.ENETUNREACH
     monkeypatch.setattr(worker.socket,'socket',lambda *args:Sock())
     monkeypatch.setattr(worker.subprocess,'run',lambda args,**kwargs:SimpleNamespace(stdout=b'tirion 0.5.0.983+a793bae22837'))
     monkeypatch.setattr(worker,'send',lambda value:captured.append(value))

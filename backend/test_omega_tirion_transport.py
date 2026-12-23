@@ -18,6 +18,8 @@ from tirion_worker import RepairTask, WorkerDisabledError
 IMAGE='sha256:'+'1'*64
 EXECUTION='a'*32
 BASE='b'*40
+PLAN_RUN='d'*32
+PLAN_SHA='e'*64
 SOURCE='prefix '+FRAGMENT+' suffix'
 SOURCE_SHA=hashlib.sha256(SOURCE.encode()).hexdigest()
 FINDING={'key':ISSUE,'rule':RULE,'file':TARGET,'line':4,'message':'Missing generic font family'}
@@ -31,13 +33,13 @@ def request(**changes):
 
 
 def test_admission_binds_exact_finding_target_and_source():
-    dispatch,admission=make_dispatch(request(),base_commit=BASE,source_sha256=SOURCE_SHA,timeout=60)
+    dispatch,admission=make_dispatch(request(),base_commit=BASE,source_sha256=SOURCE_SHA,plan_run_id=PLAN_RUN,plan_sha256=PLAN_SHA,timeout=60)
     assert admission['base_commit']==BASE and admission['source_sha256']==SOURCE_SHA
     assert dispatch['target']==TARGET and len(admission['prompt_sha256'])==64
     for invalid in (request(target_file='backend/server.py'),request(sonar_issue={**FINDING,'key':'other'}),
                     request(source_sha256='c'*64),request(source='untrusted extra file')):
         with pytest.raises(BoundaryRefusal):
-            make_dispatch(invalid,base_commit=BASE,source_sha256=SOURCE_SHA,timeout=60)
+            make_dispatch(invalid,base_commit=BASE,source_sha256=SOURCE_SHA,plan_run_id=PLAN_RUN,plan_sha256=PLAN_SHA,timeout=60)
 
 
 def test_replacement_allows_only_generic_fallback_in_exact_declaration():
@@ -52,7 +54,7 @@ def test_gateway_denies_arbitrary_model_tool_payload_and_budget():
     for bad in ({**valid,'model':'paid-model'},{**valid,'tools':[{'type':'function'}]},
                 {**valid,'url':'https://other.example/secret'},
                 {**valid,'messages':[{'role':'user','content':'x'*5000}]},
-                {**valid,'max_tokens':2048}):
+                {**valid,'max_tokens':2048},{**valid,'max_completion_tokens':128}):
         with pytest.raises(BoundaryRefusal):validate_provider_request(bad,4096)
 
 
@@ -125,7 +127,7 @@ class Workspace:
 
 def test_actual_omega_bridge_fixture_result_binds_durable_proposal(tmp_path):
     boundary=FixtureBoundary()
-    transport=OmegaTirionTransport(tmp_path,BASE,SOURCE_SHA,None,boundary=boundary)
+    transport=OmegaTirionTransport(tmp_path,BASE,SOURCE_SHA,None,plan_run_id=PLAN_RUN,plan_sha256=PLAN_SHA,boundary=boundary)
     workspace=Workspace()
     executor=TirionProposalExecutor(transport,timeout=60)
     result=executor.execute(TASK,workspace,EXECUTION)
@@ -134,6 +136,8 @@ def test_actual_omega_bridge_fixture_result_binds_durable_proposal(tmp_path):
     info=transport.diagnostics(EXECUTION)
     assert info['status']=='completed' and info['receipt']['omega_session_id']
     assert 'output' not in info['receipt']
+    assert info['receipt']['admission']['plan_run_id']==PLAN_RUN
+    assert info['receipt']['admission']['plan_sha256']==PLAN_SHA
     assert info['receipt']['patch_sha256']==hashlib.sha256(workspace.generate_patch()).hexdigest()
     assert info['receipt']['candidate_sha256']==result
     with pytest.raises(WorkerDisabledError):executor.execute(TASK,Workspace(),'c'*32)
@@ -143,7 +147,7 @@ def test_actual_omega_bridge_fixture_result_binds_durable_proposal(tmp_path):
 @pytest.mark.parametrize('outcome',['fail','unsafe'])
 def test_interrupted_or_unsafe_fixture_never_applies_or_redispatches(tmp_path,outcome):
     boundary=FixtureBoundary(outcome)
-    transport=OmegaTirionTransport(tmp_path,BASE,SOURCE_SHA,None,boundary=boundary)
+    transport=OmegaTirionTransport(tmp_path,BASE,SOURCE_SHA,None,plan_run_id=PLAN_RUN,plan_sha256=PLAN_SHA,boundary=boundary)
     workspace=Workspace()
     executor=TirionProposalExecutor(transport,timeout=60)
     with pytest.raises(WorkerDisabledError):executor.execute(TASK,workspace,EXECUTION)
@@ -403,3 +407,17 @@ def test_preflight_needs_real_container_probe_receipt_before_admission(monkeypat
     result[0]={**receipt,'network':'bridge'}
     with pytest.raises(BoundaryRefusal):jar.preflight()
     assert calls==[('removed',EXECUTION),('removed',EXECUTION)]
+
+
+def test_server_refuses_changed_persisted_omega_plan_before_tirion_dispatch(monkeypatch,tmp_path):
+    import server as s
+    monkeypatch.setenv('NIGHTOPS_TIRION_INTEGRATION','1')
+    monkeypatch.setattr(s,'real_repair_budget',lambda:None)
+    monkeypatch.setattr(s,'get',lambda run_id:{'free_tier_plan':{'issue_ids':[ISSUE],'base_commit':BASE,'summary':'changed'}})
+    def forbidden(*args,**kwargs):
+        raise AssertionError('Tirion transport must not be constructed for changed plan')
+    monkeypatch.setattr(s,'OmegaTirionTransport',forbidden)
+    state={'repository':str(s.BASE.parent.resolve(strict=True)),'target_file':TARGET,
+        'run_id':PLAN_RUN,'issue_id':ISSUE,'base_commit':BASE,'source_sha256':SOURCE_SHA,'plan_sha256':PLAN_SHA}
+    with pytest.raises(WorkerDisabledError,match='plan changed'):
+        s.real_orchestrator(tmp_path,state,execute=True)
