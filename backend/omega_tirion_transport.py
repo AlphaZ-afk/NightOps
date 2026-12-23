@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import closing
 
-from tirion_container_boundary import BoundaryRefusal, DockerTirionBoundary, FramedProcess, digest
+from tirion_container_boundary import BoundaryRefusal, DockerTirionBoundary, FramedProcess, digest, TIRION_RESERVATION
 from tirion_worker import WorkerDisabledError
 from tirion_proposal import parse_response
 from omega_reviewer import _check_values
@@ -173,6 +173,7 @@ class OmegaTirionTransport:
                     raise BoundaryRefusal('Tirion candidate changes outside admitted CSS declaration')
                 safe={k:v for k,v in receipt.items() if k!='output'}
                 safe['replacement_sha256']=digest(proposal['replacement_text'])
+                safe['provider_reserved_tokens']=TIRION_RESERVATION
                 with closing(sqlite3.connect(self.database)) as db,db:
                     changed=db.execute("UPDATE dispatches SET status='completed',receipt=? WHERE execution_id=? AND status='pending'",
                                        (json.dumps(safe,sort_keys=True),eid)).rowcount

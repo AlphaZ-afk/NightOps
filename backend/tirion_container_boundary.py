@@ -164,6 +164,9 @@ def validate_container(inspect, image, execution_id):
         raise BoundaryRefusal('Docker inspect did not establish required boundary')
 
 
+TIRION_RESERVATION = 24576
+
+
 def validate_provider_request(data, limit):
     if not isinstance(data,dict) or data.get('model')!=MODEL or data.get('tools') or data.get('tool_choice') not in (None,'none'):
         raise BoundaryRefusal('Unexpected model or tools')
@@ -219,9 +222,11 @@ class OneCallGateway:
     def forward(self,body,deadline,cancel):
         if self.attempted or cancel.is_set() or time.monotonic()>=deadline:
             raise BoundaryRefusal('Provider request unavailable or duplicate')
-        request=validate_provider_request(body,self.budget.call_tokens)
+        request=validate_provider_request(body,TIRION_RESERVATION)
+        # Validate final payload too (stream_options normalization may add bytes).
+        validate_provider_request(request,TIRION_RESERVATION)
         self.attempted=True
-        day=self.budget._reserve(preserve_review=True)
+        day=self.budget.reserve_tirion()
         if day is None:raise BoundaryRefusal('Shared free-tier budget unavailable')
         usage=None
         try:
@@ -242,14 +247,14 @@ class OneCallGateway:
                     if usage is None:raise BoundaryRefusal('Provider usage receipt missing')
             reserved_day=day
             day=None
-            recorded=self.budget._record(reserved_day,usage)
+            recorded=self.budget.record_tirion(reserved_day,usage)
             if recorded is None:raise BoundaryRefusal('Provider usage could not be reconciled')
             return {'kind':'provider_response','status':200,'content_type':expected,
                     'body':base64.b64encode(data).decode('ascii')}
         except (httpx.HTTPError,ValueError,OSError):
             raise BoundaryRefusal('Provider transport failed') from None
         finally:
-            if day is not None:self.budget._record(day,None)
+            if day is not None:self.budget.record_tirion(day,None)
 
 
 class DockerTirionBoundary:
