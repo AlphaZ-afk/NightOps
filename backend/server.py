@@ -8,17 +8,19 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictStr
-from sonar_client import SonarClient
+from sonar_client import SonarClient, SonarError
 from worker_orchestrator import WorkerOrchestrator, StateConflict as WorkerStateConflict
 from tirion_worker import RepairTask, WorkerDisabledError
 from repair_workspace import RepairWorkspace, WorkspaceError, _git as workspace_git
 from patch_verifier import DockerPatchVerifier
 from omega_reviewer import OmegaReviewer
-from repair_reports import render_morning_report
+from repair_reports import render_morning_report, render_guarded_handover
 from windows_execution import filesystem_path
 from real_planner import plan_findings, PlanningUnavailable
 from repair_demo import FreeTierDemoBudget, write_json
 from tirion_proposal import TirionProposalExecutor
+from omega_tirion_transport import OmegaTirionTransport, is_admitted_html, read_delegation, TARGET as TIRION_TARGET
+from tirion_container_boundary import DockerTirionBoundary, BoundaryRefusal
 from omega_proposal import OmegaProposalTransport
 from omega_reviewer import _check_values
 
@@ -735,7 +737,7 @@ def planned_repair(body):
             raise ValueError('Invalid verification criteria')
         # This policy is based solely on the server-validated path, never issue text.
         filename = name.rsplit('/', 1)[-1]
-        if (not name.startswith('backend/') or not name.endswith('.py')
+        if name != TIRION_TARGET and (not name.startswith('backend/') or not name.endswith('.py')
                 or filename.startswith('test_') or filename.endswith('_test.py')
                 or filename == 'conftest.py' or 'tests' in name.split('/')):
             raise ValueError('Unsupported repair type')
@@ -745,6 +747,9 @@ def planned_repair(body):
             raise ValueError('Original Sonar issue unavailable or ambiguous')
         issue = {key: findings[0].get(key) for key in
                  ('key', 'rule', 'severity', 'type', 'status', 'message', 'component', 'file', 'line', 'text_range')}
+        if name == TIRION_TARGET and (os.getenv('NIGHTOPS_TIRION_INTEGRATION') != '1'
+                or not is_admitted_html(issue)):
+            raise ValueError('Only the explicitly approved HTML finding is supported')
         task = RepairTask(item['issue_id'], (name,), item['repair_instructions'],
                           tuple(item['verification']), ('backend_pytest',), True,
                           json.dumps(issue, ensure_ascii=True, separators=(',', ':')))
@@ -790,17 +795,30 @@ def investigate_finding(uid: str, body: InvestigationSubmission):
             raise ValueError('Finding location is outside pinned source')
         if workspace_git(root, 'rev-parse', '--verify', 'HEAD^{commit}').strip().decode('ascii') != commit:
             raise ValueError('Revision changed during investigation')
+        sonar_revision = 'unverified'
+        if name == TIRION_TARGET:
+            if os.getenv('SONAR_PROJECT_KEY') != 'AlphaZ-afk_NightOps' or os.getenv('SONAR_BRANCH', 'main') != 'main':
+                raise ValueError('Unexpected Sonar project or branch')
+            with SonarClient(os.getenv('SONAR_TOKEN', '')) as client:
+                sonar_revision = client.fetch_latest_analysis_revision('AlphaZ-afk_NightOps')
+                fresh = [row for row in client.fetch_findings('AlphaZ-afk_NightOps', branch='main') if row.get('key') == task.issue_id]
+                if (len(fresh) != 1 or not is_admitted_html(fresh[0]) or
+                        client.fetch_latest_analysis_revision('AlphaZ-afk_NightOps') != sonar_revision):
+                    raise ValueError('Finding changed during revalidation')
+            workspace_git(root, 'merge-base', '--is-ancestor', sonar_revision, commit)
+            if workspace_git(root, 'cat-file', 'blob', sonar_revision + ':' + name) != baseline:
+                raise ValueError('Local target differs from analyzed Sonar main source')
         observation = {'issue_id': task.issue_id, 'file': name, 'line': line,
                        'base_commit': commit, 'source_sha256': hashlib.sha256(baseline).hexdigest(),
-                       'sonar_revision': 'unverified', 'status': 'local_source_validated'}
+                       'sonar_revision': sonar_revision, 'status': 'local_source_validated'}
         run = get(uid)
         observations = [row for row in run.get('investigations', []) if row.get('issue_id') != task.issue_id]
         run['investigations'] = [*observations, observation]
-        record(run, 'Local source and finding location validated at pinned commit; Sonar analysis revision not verified.', 'observation')
+        record(run, 'Local source and finding location validated at pinned commit; ' + ('Sonar main revision and source verified.' if sonar_revision != 'unverified' else 'Sonar analysis revision not verified.'), 'observation')
         return observation
     except StateConflict:
         raise HTTPException(409, 'Run changed concurrently; refresh and retry') from None
-    except (WorkspaceError, OSError, ValueError, TypeError, KeyError, UnicodeError):
+    except (WorkspaceError, OSError, ValueError, TypeError, KeyError, UnicodeError, SonarError):
         raise HTTPException(409, 'Cannot validate the finding against a clean tracked file at the current commit; check the repository, location and allowlist.') from None
 
 
@@ -810,6 +828,25 @@ def authorized_real_repository(root):
         raise ValueError('Repository allowlist invalid')
     return any(Path(p).is_absolute() and not Path(p).is_symlink()
                and Path(p).resolve(strict=True) == root for p in repositories)
+
+
+def real_repair_budget():
+    if os.getenv('NIGHTOPS_TIRION_INTEGRATION') != '1':
+        return FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
+    configured = os.getenv('NIGHTOPS_SHARED_FREE_TIER_DB', '')
+    path = Path(configured)
+    if not path.is_absolute() or path.is_symlink() or not path.is_file():
+        raise ValueError('Guarded integration requires the existing reviewed shared free-tier ledger')
+    path = path.resolve(strict=True)
+    if path.is_relative_to(BASE.parent.resolve(strict=True)):
+        raise ValueError('Shared ledger must stay outside the repository')
+    # Read-only recognition before constructor: never initialize a fresh/foreign DB.
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        policy = db.execute('SELECT model,in_flight,stop_reason FROM free_tier_policy WHERE id=1').fetchone()
+        db.execute('SELECT day,requests,reserved_tokens FROM reviewer_budget LIMIT 1').fetchall()
+    if policy is None or policy[0] != 'groq:openai/gpt-oss-20b' or policy[1] or policy[2]:
+        raise ValueError('Shared free-tier ledger unavailable or requires reconciliation')
+    return FreeTierDemoBudget.from_environment(path)
 
 
 @app.post('/api/runs/{uid}/free-tier-plan')
@@ -842,7 +879,7 @@ def free_tier_plan(uid: str):
     if len({item['base_commit'] for item in candidates}) != 1:
         raise HTTPException(409, 'Repository revision changed; validate findings again')
     try:
-        budget = FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
+        budget = real_repair_budget()
         plan = plan_findings(STORE / 'real-planning.sqlite', budget, uid, candidates)
         run = get(uid)
         run['free_tier_plan'] = plan
@@ -853,6 +890,7 @@ def free_tier_plan(uid: str):
 
 
 REAL_ACTIVE = set()
+REAL_WORKERS = {}
 REAL_LOCK = threading.Lock()
 
 
@@ -893,8 +931,13 @@ def real_orchestrator(directory, state, *, execute=False):
         return workspace
     if not execute:
         return WorkerOrchestrator(directory / 'jobs.sqlite', lambda task: None, workspace_recover=recover)
-    budget = FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
-    transport = OmegaProposalTransport(directory / 'proposal_calls.sqlite', budget, preserve_review=True)
+    budget = real_repair_budget()
+    if state.get('target_file') == TIRION_TARGET:
+        if os.getenv('NIGHTOPS_TIRION_INTEGRATION') != '1':
+            raise WorkerDisabledError('Guarded Tirion integration disabled')
+        transport = OmegaTirionTransport(directory, state['base_commit'], state['source_sha256'], budget)
+    else:
+        transport = OmegaProposalTransport(directory / 'proposal_calls.sqlite', budget, preserve_review=True)
     def workspace(task):
         observation = investigate_finding(state['run_id'], InvestigationSubmission(issue_id=task.issue_id))
         if (observation['base_commit'] != state['base_commit'] or
@@ -910,6 +953,8 @@ def run_real_repair(uid):
     try:
         state = real_state(uid)
         worker = real_orchestrator(real_directory(uid), state, execute=True)
+        with REAL_LOCK:
+            REAL_WORKERS[uid] = worker
         worker.dispatch(state['job_id'])
     except Exception:
         # The persisted worker events contain sanitized diagnostics; never persist exception text.
@@ -920,6 +965,7 @@ def run_real_repair(uid):
     finally:
         with REAL_LOCK:
             REAL_ACTIVE.discard(uid)
+            REAL_WORKERS.pop(uid, None)
 
 
 class RealRepairStart(BaseModel):
@@ -953,8 +999,12 @@ def start_real_repair(body: RealRepairStart):
             raise ValueError('Real repair configuration invalid')
         _check_values(json.loads(task.sonar_issue_json))
         # Validate limits and provider configuration before accepting the request.
-        FreeTierDemoBudget.from_environment(demo_root() / 'free-tier-budget.sqlite')
-    except (ValueError, OSError, sqlite3.Error, TypeError):
+        budget = real_repair_budget()
+        if task.permitted_paths[0] == TIRION_TARGET:
+            if os.getenv('NIGHTOPS_TIRION_LIVE_APPROVED') != '1' or 'backend/test_shift_html_contract.py' not in files:
+                raise ValueError('Guarded HTML worker and static regression test required')
+            DockerTirionBoundary(os.getenv('NIGHTOPS_TIRION_IMAGE_ID',''), budget, os.environ['GROQ_API_KEY']).preflight()
+    except (ValueError, OSError, sqlite3.Error, TypeError, BoundaryRefusal):
         raise HTTPException(409, 'Configure an explicit repository allowlist, tracked Docker snapshot including target and tests, private run store outside the checkout, and valid free-tier limits.') from None
     # Claim the run/finding/revision before creating or dispatching a job. An
     # interrupted claim is never silently retried or turned into a second job.
@@ -979,6 +1029,7 @@ def start_real_repair(body: RealRepairStart):
     directory.mkdir()
     state = {'run_id': body.run_id, 'issue_id': body.issue_id, 'repository': str(root),
              'base_commit': observation['base_commit'], 'source_sha256': observation['source_sha256'],
+             'target_file': task.permitted_paths[0], 'sonar_revision': observation.get('sonar_revision'),
              'snapshot_files': files, 'created_at': now()}
     worker = real_orchestrator(directory, state)
     state['job_id'] = worker.submit(task, run_id=body.run_id)
@@ -1008,8 +1059,12 @@ def real_snapshot(uid):
     with REAL_LOCK:
         active = uid in REAL_ACTIVE
     error = demo_file(directory, 'error.json')
+    delegation = read_delegation(directory, job.get('execution_id')) if state.get('target_file') == TIRION_TARGET else None
+    if delegation and job.get('patch_digest') and (delegation.get('receipt') or {}).get('patch_sha256') != job['patch_digest']:
+        raise HTTPException(409, 'Delegation receipt does not match verified repair patch')
     return {'id': uid, 'run_id': state['run_id'], 'issue_id': state['issue_id'],
             'base_commit': state['base_commit'], 'created_at': state['created_at'],
+            'sonar_analysis_revision': state.get('sonar_revision', 'unverified'), 'tirion_delegation': delegation,
             'job': repair_public(job), 'events': events, 'patch': patch, 'active': active,
             'error': json.loads(error.read_text(encoding='utf-8'))['message'] if error.is_file() else None}
 
@@ -1043,6 +1098,17 @@ def reject_real_repair(uid: str):
     return real_snapshot(uid)
 
 
+@app.post('/api/real-repairs/{uid}/cancel')
+def cancel_real_repair(uid: str):
+    state = real_state(uid)
+    with REAL_LOCK:
+        worker = REAL_WORKERS.get(uid)
+    if worker is None:
+        raise HTTPException(409, 'No active repair process to cancel; reconcile checkpoint first')
+    repair_call(lambda: worker.cancel(state['job_id']))
+    return real_snapshot(uid)
+
+
 @app.get('/api/real-repairs/{uid}/patch')
 def deliver_real_patch(uid: str):
     directory = real_directory(uid)
@@ -1057,12 +1123,17 @@ def real_repair_report(uid: str):
     snapshot = real_snapshot(uid)
     run = get(snapshot['run_id'])
     report = render_morning_report(run, [snapshot['job']], repair_events={snapshot['job']['id']: snapshot['events']})
-    report['execution'] = 'Real repair checkpoint with free-tier Omega proposals; Tirion CLI remains disabled. Sonar analysis revision is unverified.'
+    if snapshot.get('tirion_delegation') is not None or real_state(uid).get('target_file') == TIRION_TARGET:
+        report['execution'] = 'Guarded Omega-to-Tirion delegation; only persisted receipts are reported.'
+        report['tirion_delegation'] = snapshot.get('tirion_delegation')
+        report['handover'] = render_guarded_handover(run, snapshot, snapshot.get('tirion_delegation'), sonar_revision=snapshot['sonar_analysis_revision'])
+    else:
+        report['execution'] = 'Real repair checkpoint with free-tier Omega proposals; Tirion CLI remains disabled. Sonar analysis revision is unverified.'
     report['costs']['planning_usage'] = (run.get('free_tier_plan') or {}).get('usage')
     if snapshot['job'].get('state') == 'awaiting_approval':
         report['pending_approvals'].append({'kind': 'human_repair_approval', 'job_id': snapshot['job']['id'],
                                             'digest': snapshot['job'].get('patch_digest')})
-    return JSONResponse({'report': report, 'patch': snapshot['patch'], 'sonar_analysis_revision': 'unverified'},
+    return JSONResponse({'report': report, 'patch': snapshot['patch'], 'sonar_analysis_revision': snapshot.get('sonar_analysis_revision', 'unverified')},
                         headers={'Content-Disposition': 'attachment; filename="morning-report.json"'})
 
 

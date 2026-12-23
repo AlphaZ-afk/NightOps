@@ -56,3 +56,37 @@ def render_morning_report(job, repair_jobs, *, repair_events=None):
         'events': job.get('events', []),
         'execution': 'Live repository repair disabled: sandbox isolation and Tirion CLI capabilities have not been verified.',
     }
+
+def render_guarded_handover(run, repair, delegation, *, sonar_revision):
+    """Small handover derived only from persisted facts, never guessed PR readiness."""
+    job = repair.get('job') or {}
+    evidence = job.get('verification_evidence') or {}
+    review = evidence.get('review') or {}
+    gate = evidence.get('sonar_reanalysis') or {}
+    lines = ['Good morning. Here is what happened while you were asleep.']
+    findings = run.get('scan', {}).get('candidates', [])
+    lines.append(f'- SonarQube: {len(findings)} findings observed; source revision ' +
+                 (sonar_revision or 'unverified') + '.')
+    if delegation and delegation.get('status') == 'completed':
+        receipt = delegation.get('receipt') or {}
+        lines.append('- Omega delegated the admitted finding to Tirion; receipt ' +
+                     str(receipt.get('omega_session_id', 'unavailable')) + '.')
+    else:
+        lines.append('- Tirion delegation is not verified complete.')
+    baseline = evidence.get('baseline') or {}
+    results = evidence.get('results') or []
+    lines.append('- Docker baseline: ' + str(baseline.get('status', 'not executed')) +
+                 '; candidate checks: ' + (', '.join(str(row.get('status', 'unknown')) for row in results) if results else 'not executed') + '.')
+    lines.append('- Independent Omega review: ' + str(review.get('status', 'not executed')) + '.')
+    lines.append('- Candidate Sonar reanalysis: ' + str(gate.get('status', 'pending')) + '.')
+    if job.get('state') == 'awaiting_approval':
+        lines.append('Needs you: review the verified repair and approve or reject it.')
+    elif job.get('state') == 'awaiting_reanalysis':
+        lines.append('Needs you: confirm the candidate quality gate; no merge is authorized.')
+    elif job.get('state') in ('running','verifying','preparing'):
+        lines.append('Needs you: nothing yet; work is still in progress.')
+    elif job.get('state') == 'completed':
+        lines.append('Needs you: no repair approval pending.')
+    else:
+        lines.append('Needs you: inspect the incomplete or failed checkpoint; no automatic replay.')
+    return '\n'.join(lines)
