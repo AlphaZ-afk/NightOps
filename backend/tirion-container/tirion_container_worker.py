@@ -133,7 +133,7 @@ def main():
     args=['/usr/local/bin/tirion','--mode','ask','--prompt','-','--format','result-json',
           '--output-schema',json.dumps(SCHEMA,separators=(',',':')),'--output-schema-retries','0',
           '--prompt-permission-mode','fail-on-ask','--deny-tool','*','--no-subagents',
-          '--no-memory-auto-save','--in-process','--shell-sandbox','external','--max-model-requests','1',
+          '--no-memory-auto-save','--in-process','--shell-sandbox','required','--max-model-requests','1',
           '--max-output-tokens','1024','--ephemeral','--timeout',str(timeout),
           '--instructions-file','/nightops-work/nightops-instructions.txt','--build-provider-profile','nightops-gateway',
           '--build-base-model',MODEL]

@@ -84,7 +84,7 @@ def test_docker_command_and_inspect_reject_host_exposure():
 def test_gateway_refuses_duplicate_or_unreserved_calls_without_transport(monkeypatch):
     class Budget:
         call_tokens=4096
-        def _reserve(self,**kwargs):return None
+        def reserve_tirion(self):return None
     def forbidden(*args,**kwargs):raise AssertionError('No provider call')
     gateway=OneCallGateway(Budget(),'fixture-not-key',client_factory=forbidden)
     body={'model':MODEL,'messages':[{'role':'user','content':'repair'}],'max_tokens':100}
@@ -132,6 +132,8 @@ def test_actual_omega_bridge_fixture_result_binds_durable_proposal(tmp_path):
     workspace=Workspace()
     executor=TirionProposalExecutor(transport,timeout=60)
     result=executor.execute(TASK,workspace,EXECUTION)
+    assert (tmp_path/'omega-home'/'store.key').is_file()
+    assert (tmp_path/'omega_sessions.json').is_file()
     assert workspace.source==SOURCE.replace('Georgia;','Georgia, serif;')
     assert result==hashlib.sha256(workspace.source.encode()).hexdigest()
     info=transport.diagnostics(EXECUTION)
@@ -164,10 +166,10 @@ def test_gateway_forwards_exact_one_pinned_request_and_records_usage():
     calls=[]; reservations=[]; records=[]
     class Budget:
         call_tokens=4096
-        def _reserve(self,**kwargs):
-            reservations.append(kwargs)
+        def reserve_tirion(self):
+            reservations.append(24576)
             return '2026-12-23'
-        def _record(self,day,usage):
+        def record_tirion(self,day,usage):
             records.append((day,usage)); return usage
     def handle(req):
         calls.append(req)
@@ -178,7 +180,7 @@ def test_gateway_forwards_exact_one_pinned_request_and_records_usage():
     gateway=OneCallGateway(Budget(),'fixture-key',client_factory=lambda **kwargs:httpx.Client(transport=httpx.MockTransport(handle),**kwargs))
     response=gateway.forward({'model':MODEL,'messages':[{'role':'user','content':'fixture'}],'max_tokens':128},time.monotonic()+3,threading.Event())
     assert response['status']==200 and len(calls)==1
-    assert reservations==[{'preserve_review':True}]
+    assert reservations==[24576]
     assert records==[('2026-12-23',{'inputTokens':10,'outputTokens':4})]
 
 
@@ -187,8 +189,8 @@ def test_gateway_missing_usage_locks_unknown_and_does_not_retry():
     records=[]
     class Budget:
         call_tokens=4096
-        def _reserve(self,**kwargs):return 'day'
-        def _record(self,day,usage):records.append((day,usage));return usage
+        def reserve_tirion(self):return 'day'
+        def record_tirion(self,day,usage):records.append((day,usage));return usage
     gateway=OneCallGateway(Budget(),'fixture-key',client_factory=lambda **kwargs:httpx.Client(
         transport=httpx.MockTransport(lambda req:httpx.Response(200,json={'choices':[]})),**kwargs))
     body={'model':MODEL,'messages':[{'role':'user','content':'fixture'}],'max_tokens':128}
@@ -422,3 +424,45 @@ def test_server_refuses_changed_persisted_omega_plan_before_tirion_dispatch(monk
         'run_id':PLAN_RUN,'issue_id':ISSUE,'base_commit':BASE,'source_sha256':SOURCE_SHA,'plan_sha256':PLAN_SHA}
     with pytest.raises(WorkerDisabledError,match='plan changed'):
         s.real_orchestrator(tmp_path,state,execute=True)
+
+def test_tirion_reservation_uses_existing_daily_budget_and_preserves_review(tmp_path,monkeypatch):
+    from repair_demo import FreeTierDemoBudget
+    monkeypatch.setenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED','1')
+    budget=FreeTierDemoBudget(tmp_path/'budget.sqlite')
+    day=budget._reserve(preserve_review=True)
+    assert day and budget._record(day,{'inputTokens':100,'outputTokens':50})
+    assert budget.reserve_tirion()==day
+    assert budget._reserve() is None
+    assert budget.record_tirion(day,{'inputTokens':5000,'outputTokens':1024})
+    row=budget.status()['usage'][0]
+    assert row['requests']==2 and row['reserved_tokens']==4096+24576
+    assert budget.reserve_tirion() is None
+    assert budget._reserve()==day
+    assert budget._record(day,{'inputTokens':10,'outputTokens':10})
+    assert budget.status()['usage'][0]['reserved_tokens']==32768
+
+def test_tirion_large_reservation_refuses_when_review_slot_not_available(tmp_path,monkeypatch):
+    from repair_demo import FreeTierDemoBudget
+    monkeypatch.setenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED','1')
+    budget=FreeTierDemoBudget(tmp_path/'budget.sqlite',daily_tokens=28000)
+    assert budget.reserve_tirion() is None
+    assert not budget.status()['in_flight']
+    assert not budget.status()['stop_reason']
+
+def test_tirion_usage_unknown_or_oversize_stops_shared_budget(tmp_path,monkeypatch):
+    from repair_demo import FreeTierDemoBudget
+    monkeypatch.setenv('NIGHTOPS_REVIEW_FREE_TIER_CONFIRMED','1')
+    for index,usage in enumerate((None,{'inputTokens':24576,'outputTokens':1})):
+        budget=FreeTierDemoBudget(tmp_path/f'budget-{index}.sqlite')
+        day=budget.reserve_tirion()
+        assert day and budget.record_tirion(day,usage) is None
+        assert budget.status()['stop_reason'] and not budget.status()['in_flight']
+        assert budget._reserve() is None
+
+def test_tirion_gateway_refuses_oversize_without_reservation_or_provider():
+    class Budget:
+        def reserve_tirion(self):raise AssertionError('Reservation attempted')
+    gate=OneCallGateway(Budget(),'fixture',client_factory=lambda **kw:None)
+    body={'model':MODEL,'messages':[{'role':'user','content':'x'*24576}],'max_tokens':1024}
+    with pytest.raises(BoundaryRefusal,match='reservation'):
+        gate.forward(body,time.monotonic()+5,threading.Event())

@@ -1,5 +1,6 @@
 """Offline verifier contract tests and opt-in Docker integration tests."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -161,6 +162,46 @@ def test_frontend_task_cannot_use_backend_pytest():
     assert verifier.baseline(task, WorkspaceDouble(), 'exec')['status'] == 'failed'
     assert not runner.calls
 
+
+
+def test_exact_guarded_html_verification_and_unrelated_changes_refused():
+    target = 'backend/shift.html'
+    contract = 'backend/test_shift_html_contract.py'
+    issue = 'AaKJr6N0mly3cZBwKoJb'
+    finding = {'key': issue, 'rule': 'css:S4649', 'file': target, 'line': 4}
+    task = RepairTask(issue, (target,), 'Generic serif fallback', ('Reanalyse',),
+                      ('backend_pytest',), True, json.dumps(finding))
+    class HtmlWorkspace(WorkspaceDouble):
+        source = '<style>em{font-family:Georgia;color:#bcdbff}</style>'
+        current = source
+        def baseline_source(self, name):
+            return self.source, hashlib.sha256(self.source.encode()).hexdigest()
+        def proposal_source(self, name):
+            return self.current, hashlib.sha256(self.current.encode()).hexdigest()
+        def inspect_changes(self):
+            return [target] if self.current != self.source else []
+    workspace = HtmlWorkspace()
+    runner = RunnerDouble([result('1'), result('2')])
+    verifier = DockerPatchVerifier([target, contract], runner=runner, reviewer=reviewer)
+    baseline = verifier.baseline(task, workspace, 'exec')
+    assert baseline['status'] == 'passed'
+    workspace.current = workspace.source.replace('Georgia;', 'Georgia, serif;')
+    evidence = verifier.verify(task, workspace, 'exec', workspace.patch, baseline)
+    assert evidence['status'] == 'passed' and evidence['review']['status'] == 'passed'
+    assert not is_approved(evidence, task, workspace.base_commit, 'exec', hashlib.sha256(workspace.patch).hexdigest())
+    assert len(runner.calls) == 2 and runner.calls[0][:3] == runner.calls[1][:3]
+    workspace.current += '<script>unexpected()</script>'
+    assert verifier.verify(task, workspace, 'exec', workspace.patch, baseline)['status'] == 'failed'
+    assert len(runner.calls) == 2
+    workspace.current = workspace.source
+    for invalid in (
+        RepairTask(issue, (target,), 'Repair', ('Reanalyse',), ('backend_pytest',), False, json.dumps(finding)),
+        RepairTask(issue, (target,), 'Repair', ('Reanalyse',), ('backend_pytest',), True, json.dumps({**finding, 'line': 5})),
+        RepairTask(issue, ('backend/other.html',), 'Repair', ('Reanalyse',), ('backend_pytest',), True, json.dumps(finding)),
+    ):
+        assert verifier.baseline(invalid, workspace, 'exec')['status'] == 'failed'
+    assert DockerPatchVerifier([target], runner=RunnerDouble([])).baseline(task, workspace, 'exec')['status'] == 'failed'
+    assert len(runner.calls) == 2
 
 def test_sonar_reanalysis_is_independent_of_passing_tests_and_review():
     task = RepairTask('issue', ('backend/core.py',), 'Repair', ('Reanalyse issue',),

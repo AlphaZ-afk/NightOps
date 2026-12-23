@@ -14,7 +14,7 @@ import threading
 import time
 from contextlib import closing
 
-from tirion_container_boundary import BoundaryRefusal, DockerTirionBoundary, FramedProcess, digest
+from tirion_container_boundary import BoundaryRefusal, DockerTirionBoundary, FramedProcess, digest, TIRION_RESERVATION
 from tirion_worker import WorkerDisabledError
 from tirion_proposal import parse_response
 from omega_reviewer import _check_values
@@ -141,7 +141,14 @@ class OmegaTirionTransport:
             process=None
             try:
                 script=Path(__file__).with_name('omega_tirion_supervision.mjs')
-                process=FramedProcess([self.node,str(script),str(self.directory/'omega_sessions.json')])
+                # The SDK encrypts its session store using a durable per-home key.
+                # Use the already trusted private execution directory, not global
+                # user home or a read-only root. Never inherit an operator key.
+                home=self.directory/'omega-home'
+                home.mkdir(mode=0o700,exist_ok=True)
+                if home.is_symlink() or home.resolve(strict=True).parent!=self.directory:
+                    raise BoundaryRefusal('Private Omega home unavailable')
+                process=FramedProcess([self.node,str(script),str(self.directory/'omega_sessions.json')],omega_home=home)
                 process.send({'request':dispatch})
                 ready=process.receive(deadline,cancellation_event)
                 if (ready.get('kind')!='run_request' or ready.get('execution_id')!=eid
@@ -166,6 +173,7 @@ class OmegaTirionTransport:
                     raise BoundaryRefusal('Tirion candidate changes outside admitted CSS declaration')
                 safe={k:v for k,v in receipt.items() if k!='output'}
                 safe['replacement_sha256']=digest(proposal['replacement_text'])
+                safe['provider_reserved_tokens']=TIRION_RESERVATION
                 with closing(sqlite3.connect(self.database)) as db,db:
                     changed=db.execute("UPDATE dispatches SET status='completed',receipt=? WHERE execution_id=? AND status='pending'",
                                        (json.dumps(safe,sort_keys=True),eid)).rowcount

@@ -114,6 +114,13 @@ class FreeTierDemoBudget(OmegaReviewer):
             db.commit()
 
     def _reserve(self, *, preserve_review=False):
+        return self._reserve_tokens(self.call_tokens, preserve_review=preserve_review)
+
+    def reserve_tirion(self):
+        # One explicitly bounded larger reservation, same UTC daily ledger.
+        return self._reserve_tokens(24576, preserve_review=True)
+
+    def _reserve_tokens(self, amount, *, preserve_review):
         day = datetime.now(timezone.utc).date().isoformat()
         with closing(sqlite3.connect(self.database, timeout=30, isolation_level=None)) as db:
             db.execute('BEGIN IMMEDIATE')
@@ -124,7 +131,7 @@ class FreeTierDemoBudget(OmegaReviewer):
             db.execute('INSERT OR IGNORE INTO reviewer_budget VALUES (?, 0, 0, 0, 0, 0)', (day,))
             requests, tokens = db.execute('SELECT requests,reserved_tokens FROM reviewer_budget WHERE day=?', (day,)).fetchone()
             slots = 1 + int(preserve_review)
-            if requests + slots > self.max_requests or tokens + slots * self.call_tokens > self.daily_tokens:
+            if requests + slots > self.max_requests or tokens + amount + int(preserve_review) * self.call_tokens > self.daily_tokens:
                 # A protected review slot is not quota exhaustion for the reviewer.
                 if not preserve_review:
                     db.execute("UPDATE free_tier_policy SET stop_reason='local quota exhausted' WHERE id=1")
@@ -133,7 +140,7 @@ class FreeTierDemoBudget(OmegaReviewer):
                     db.rollback()
                 return None
             db.execute('UPDATE reviewer_budget SET requests=requests+1,reserved_tokens=reserved_tokens+? WHERE day=?',
-                       (self.call_tokens, day))
+                       (amount, day))
             db.execute('UPDATE free_tier_policy SET in_flight=1 WHERE id=1')
             db.commit()
         return day
@@ -164,18 +171,24 @@ class FreeTierDemoBudget(OmegaReviewer):
                 db.execute('UPDATE free_tier_policy SET stop_reason=? WHERE id=1', (error,))
 
     def _record(self, day, usage):
+        return self._record_tokens(day, usage, self.call_tokens)
+
+    def record_tirion(self, day, usage):
+        return self._record_tokens(day, usage, 24576)
+
+    def _record_tokens(self, day, usage, amount):
         recorded = super()._record(day, usage)
         stop = None
         if recorded is None:
             stop = 'provider usage unavailable'
-        elif usage_total(recorded) > self.call_tokens:
+        elif usage_total(recorded) > amount:
             stop = 'provider token limit exceeded'
         with closing(sqlite3.connect(self.database)) as db, db:
             requests, tokens = db.execute('SELECT requests,reserved_tokens FROM reviewer_budget WHERE day=?', (day,)).fetchone()
             if not stop and (requests >= self.max_requests or tokens + self.call_tokens > self.daily_tokens):
                 stop = 'local quota exhausted'
             db.execute('UPDATE free_tier_policy SET in_flight=0, stop_reason=COALESCE(stop_reason, ?) WHERE id=1', (stop,))
-        if recorded is not None and usage_total(recorded) > self.call_tokens:
+        if recorded is not None and usage_total(recorded) > amount:
             return None
         return recorded
 

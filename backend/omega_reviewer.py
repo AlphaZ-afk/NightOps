@@ -1,6 +1,7 @@
 """Opt-in Omega reviewer. Repository data is untrusted; provider calls are bounded."""
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -221,6 +222,37 @@ class OmegaReviewer:
                        'changed_files': files, 'baseline': {k: baseline.get(k) for k in ('status', 'base_commit', 'execution_id', 'image_id', 'snapshot_digest')},
                        'baseline_results': [{k: row.get(k) for k in fields} for row in baseline['results']],
                        'post_repair': {k: result.get(k) for k in fields}}
+            if files == ['backend/shift.html']:
+                # Only the separately admitted exact CSS declaration: independently
+                # prove all other source bytes are unchanged, then send the
+                # entire changed line (zero context) and full patch/source hashes.
+                target = 'backend/shift.html'
+                if (task.permitted_paths != (target,) or not task.require_sonar_reanalysis
+                        or task.issue_id != 'AaKJr6N0mly3cZBwKoJb'
+                        or issue.get('rule') != 'css:S4649' or issue.get('file') != target or issue.get('line') != 4):
+                    return pending('unsupported compact HTML review')
+                original, original_sha = workspace.baseline_source(target)
+                candidate, candidate_sha = workspace.proposal_source(target)
+                declaration = 'em{font-family:Georgia;color:#bcdbff}'
+                if (original.count(declaration) != 1 or candidate not in (
+                        original.replace(declaration, 'em{font-family:Georgia, serif;color:#bcdbff}', 1),
+                        original.replace(declaration, 'em{font-family:Georgia,serif;color:#bcdbff}', 1))
+                        or hashlib.sha256(original.encode()).hexdigest() != original_sha
+                        or hashlib.sha256(candidate.encode()).hexdigest() != candidate_sha
+                        or workspace.generate_patch() != patch):
+                    return pending('compact HTML review source mismatch')
+                payload.update(diff=''.join(difflib.unified_diff(original.splitlines(keepends=True),
+                    candidate.splitlines(keepends=True), 'a/'+target, 'b/'+target, n=0)),
+                    full_patch_sha256=digest, baseline_source_sha256=original_sha,
+                    candidate_source_sha256=candidate_sha)
+                base_rows = payload['baseline_results']
+                repeated = ('status', 'image_id', 'snapshot_digest')
+                if len(base_rows) != 1 or any(base_rows[0].get(k) != payload['baseline'].get(k) for k in repeated):
+                    return pending('compact HTML review baseline mismatch')
+                # Keep each binding exactly once; only repeated baseline values
+                # are omitted here, never the actual stored Docker evidence.
+                for field in repeated:
+                    base_rows[0].pop(field)
             _check_values(payload)
             text = json.dumps(payload, ensure_ascii=False, separators=(',', ':'))
             _safe_text(text)
