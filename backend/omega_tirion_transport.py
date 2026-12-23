@@ -141,7 +141,14 @@ class OmegaTirionTransport:
             process=None
             try:
                 script=Path(__file__).with_name('omega_tirion_supervision.mjs')
-                process=FramedProcess([self.node,str(script),str(self.directory/'omega_sessions.json')])
+                # The SDK encrypts its session store using a durable per-home key.
+                # Use the already trusted private execution directory, not global
+                # user home or a read-only root. Never inherit an operator key.
+                home=self.directory/'omega-home'
+                home.mkdir(mode=0o700,exist_ok=True)
+                if home.is_symlink() or home.resolve(strict=True).parent!=self.directory:
+                    raise BoundaryRefusal('Private Omega home unavailable')
+                process=FramedProcess([self.node,str(script),str(self.directory/'omega_sessions.json')],omega_home=home)
                 process.send({'request':dispatch})
                 ready=process.receive(deadline,cancellation_event)
                 if (ready.get('kind')!='run_request' or ready.get('execution_id')!=eid

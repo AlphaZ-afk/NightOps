@@ -19,7 +19,7 @@ export function tirionArgs(timeout) {
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 180) throw Error('invalid timeout')
   return ['--mode','ask','--prompt','-','--format','result-json','--output-schema',JSON.stringify(SCHEMA),
     '--output-schema-retries','0','--prompt-permission-mode','fail-on-ask','--deny-tool','*',
-    '--no-subagents','--no-memory-auto-save','--in-process','--shell-sandbox','external',
+    '--no-subagents','--no-memory-auto-save','--in-process','--shell-sandbox','required',
     '--max-model-requests','1','--max-output-tokens','1024','--ephemeral','--timeout',String(timeout),
     '--instructions-file','/nightops-work/nightops-instructions.txt',
     '--build-provider-profile','nightops-gateway','--build-base-model','openai/gpt-oss-20b']

@@ -132,6 +132,8 @@ def test_actual_omega_bridge_fixture_result_binds_durable_proposal(tmp_path):
     workspace=Workspace()
     executor=TirionProposalExecutor(transport,timeout=60)
     result=executor.execute(TASK,workspace,EXECUTION)
+    assert (tmp_path/'omega-home'/'store.key').is_file()
+    assert (tmp_path/'omega_sessions.json').is_file()
     assert workspace.source==SOURCE.replace('Georgia;','Georgia, serif;')
     assert result==hashlib.sha256(workspace.source.encode()).hexdigest()
     info=transport.diagnostics(EXECUTION)

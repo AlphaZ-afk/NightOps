@@ -70,6 +70,7 @@ def test_worker_builds_fixed_tool_disabled_offline_cli_with_only_mocked_process(
         assert args[0]=='/usr/local/bin/tirion'
         assert args[args.index('--prompt-permission-mode')+1]=='fail-on-ask'
         assert args[args.index('--deny-tool')+1]=='*'
+        assert args[args.index('--shell-sandbox')+1]=='required'
         assert args[args.index('--max-model-requests')+1]=='1'
         assert kwargs['env']['TIRION_OFFLINE']=='1'
         assert 'GROQ_API_KEY' not in kwargs['env']
