@@ -2,16 +2,58 @@ name: NightOps quality
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   quality:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
+      - name: Admit trusted source
+        env:
+          EVENT: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$EVENT" == pull_request ]]; then
+            [[ "$HEAD_REPOSITORY" == "$REPOSITORY" && "$BASE_REF" == main ]]
+            [[ "$AUTHOR_ASSOCIATION" =~ ^(OWNER|MEMBER|COLLABORATOR)$ ]]
+            [[ "$HEAD_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$ ]]
+            [[ "$HEAD_REF" != main && "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+            git check-ref-format "refs/heads/$HEAD_REF"
+          else
+            [[ "$GIT_REF" == refs/heads/main ]]
+          fi
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+          persist-credentials: false
+      - name: Verify checkout revision
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          if [[ "$EVENT" == pull_request ]]; then
+            git cat-file -e "$BASE_SHA^{commit}"
+            test "$(git rev-parse refs/remotes/origin/main)" = "$BASE_SHA"
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -19,12 +61,16 @@ jobs:
         with:
           python-version: '3.13'
       - run: npm install --no-audit && npm ci --prefix backend --ignore-scripts
-      - run: npm run build
+      - name: Build frontend
+        run: npm run build
       - run: python -m pip install -r backend/requirements.txt
-      - run: python -m pytest backend --cov=backend --cov-report=xml
+      - name: Run Python tests with coverage
+        run: python -m pytest backend --cov=backend --cov-report=xml
       - name: Run offline Omega JavaScript tests with LCOV
         run: node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage-js.lcov backend/test_omega_request.mjs backend/test_omega_diagnostics.mjs
-      - uses: SonarSource/sonarqube-scan-action@v6
+      - name: Scan trusted pull request
+        if: ${{ success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: SonarSource/sonarqube-scan-action@v6
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonarcloud.io
@@ -32,4 +78,20 @@ jobs:
           args: >
             -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
             -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.pullrequest.key=${{ github.event.pull_request.number }}
+            -Dsonar.pullrequest.branch=${{ github.event.pull_request.head.ref }}
+            -Dsonar.pullrequest.base=main
+            -Dsonar.scm.revision=${{ github.event.pull_request.head.sha }}
+            -Dsonar.qualitygate.wait=true
+      - name: Scan main branch
+        if: ${{ success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        with:
+          args: >
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.scm.revision=${{ github.sha }}
             -Dsonar.qualitygate.wait=true
