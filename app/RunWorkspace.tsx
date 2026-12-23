@@ -4,6 +4,8 @@ import {motion,useReducedMotion} from 'framer-motion'
 import {Moon,ArrowUp,FileCode2,PanelLeft,SquarePen,ShieldCheck,Upload,X,Download,Radio,ChevronDown,LoaderCircle} from 'lucide-react'
 import {Landscape} from './Landing'
 import './runs.css'
+import RepositoryActivity from './RepositoryActivity'
+import './repository-activity.css'
 
 type EventRow={at:string,phase:string,message:string,type:string}
 type Run={id:string,mode:string,source:string,phase:string,model:string,cycle:number,paused:boolean,
@@ -107,6 +109,7 @@ export default function RunWorkspace(){
  },[])
  const [busy,lock]=useState(false),[error,warn]=useState('')
  const [report,open]=useState<ReturnType<typeof decodeReport>|null>(null)
+ const [repositoryAvailable,setRepositoryAvailable]=useState(false)
  const [confirm,ask]=useState(false)
  const version=useRef(0),file=useRef<HTMLInputElement>(null)
  const reduced=useReducedMotion()
@@ -237,8 +240,8 @@ export default function RunWorkspace(){
    </div>}
    {draft&&!confirm&&<small className="nr-caption">{matched?(sonarqube?'Fetch and prioritize open issues from SonarQube Cloud.':'Scan '+(feed.root||'the configured folder')+' for unused imports and propose a patch.'):'Choose one task · TypeScript imports or SonarQube findings'}</small>}
  </div>
- return <div className={'studio nr '+(viewing?'thread':'empty')}>
-   <div className="backdrop"><Landscape still={!!reduced||viewing}/></div>
+ return <div className={'studio nr '+(viewing||repositoryAvailable?'thread':'empty')}>
+   <div className="backdrop"><Landscape still={!!reduced||viewing||repositoryAvailable}/></div>
    <div className="topline">
      <button aria-label="Run history" onClick={()=>show(!drawer)}><PanelLeft/></button>
      <a href="#overview"><Moon fill="currentColor"/>NightOps</a>
@@ -258,7 +261,7 @@ export default function RunWorkspace(){
    <motion.div className="nr-body" initial={reduced?false:{opacity:0,y:10}} animate={{opacity:1,y:0}}>
    {error&&<p role="alert">{error}</p>}
    {network==='Disconnected'&&!report&&<p role="alert">Backend disconnected. Start the backend with <code>python start_workspace.py</code> and keep this page open. Saved repair reports still work offline.</p>}
-   {!viewing&&<div className="nr-intro"><h1>What should we <em>check tonight?</em></h1></div>}
+   {!viewing&&<>{!repositoryAvailable&&<div className="nr-intro"><h1>What should we <em>check tonight?</em></h1></div>}<RepositoryActivity onReady={setRepositoryAvailable}/></>}
    {repair&&<>
      <div className="nr-question">Real repository repair · {repair.issue_id}</div>
      <div className="nr-agent"><Moon fill="currentColor"/>NightOps <small>Free-tier Omega · pinned {repair.base_commit}</small></div>
@@ -348,8 +351,8 @@ export default function RunWorkspace(){
      <div className="nr-line nr-links">{['report.json','log',...(run.phase==='approved'?['patch']:[])].map(a=><a key={a} download={run.id+'.'+a} href={'/api/runs/'+run.id+'/'+a}><Download/>{a}</a>)}</div>
    </>}
    </motion.div>
-   {!viewing&&composer}
+   {!viewing&&!repositoryAvailable&&composer}
    </div>
-   {viewing&&composer}
+   {(viewing||repositoryAvailable)&&composer}
  </div>
 }

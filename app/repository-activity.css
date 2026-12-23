@@ -1,0 +1,10 @@
+/* Native workspace form controls: same palette and thread surfaces as .nr. */
+.nr .repo-activity{margin:28px 0}
+.nr .repo-form label,.nr .repo-picker{display:block;color:#badaff;font-size:13px;margin:10px 0 4px;padding:0}
+.nr .repo-form input:not([type=checkbox]),.nr .repo-form textarea,.nr .repo-form select,.nr .repo-picker select{display:block;width:100%;height:auto;min-width:0;border:1px solid var(--edge);border-radius:12px;background:#1523429e;color:#eff5ff;padding:10px 12px;font:inherit;font-size:14px;margin:4px 0 14px}
+.nr .repo-form textarea{resize:vertical;font:13px/1.6 Consolas,monospace}
+.nr .repo-form input:focus-visible,.nr .repo-form textarea:focus-visible,.nr select:focus-visible{outline:2px solid #aacdff;outline-offset:2px}
+.nr .repo-consent{display:flex;align-items:flex-start;gap:8px;font-size:13px;color:#cbdaf2;margin:13px 0 15px}
+.nr .repo-consent input{flex:none;margin-top:3px}
+.nr .repo-form select option,.nr .repo-picker select option{background:#0b1734;color:#eff5ff}
+.nr .repo-activity button:disabled{opacity:.55;cursor:not-allowed}
