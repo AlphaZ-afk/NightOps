@@ -1207,4 +1207,6 @@ def repair_patch(job_id: str):
 @app.get("/shift")
 async def shift():
     return FileResponse(BASE/"shift.html")
+from generic_repository_api import router as generic_repository_router
+app.include_router(generic_repository_router)
 app.mount("/",StaticFiles(directory=BASE.parent/"out",html=True,check_dir=False))
