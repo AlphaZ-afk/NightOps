@@ -67,7 +67,7 @@ jobs:
       - name: Run Python tests with coverage
         run: python -m pytest backend --cov=backend --cov-report=xml
       - name: Run offline Omega JavaScript tests with LCOV
-        run: node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage-js.lcov backend/test_omega_request.mjs backend/test_omega_diagnostics.mjs backend/test_omega_tirion_supervision.mjs
+        run: node --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage-js.lcov backend/test_omega_request.mjs backend/test_omega_diagnostics.mjs backend/test_omega_tirion_supervision.mjs app/test-generic-activity.mjs
       - name: Scan trusted pull request
         if: ${{ success() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         uses: SonarSource/sonarqube-scan-action@v6
